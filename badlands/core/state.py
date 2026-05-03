@@ -30,13 +30,17 @@ class User:
     credentials_exposed: bool = False
 
 
+def _default_attacker_credentials():
+    return {"alice"}
+
+
 @dataclass
 class WorldState:
     seed: int
     users: dict[str, User] = field(default_factory=dict)
     hosts: dict[str, Host] = field(default_factory=dict)
     attacker_host: str = "ws-alice"
-    attacker_credentials: set[str] = field(default_factory=lambda: {"alice"})
+    attacker_credentials: set[str] = field(default_factory=_default_attacker_credentials)
     collected_files: set[str] = field(default_factory=set)
     exfiltrated_files: set[str] = field(default_factory=set)
     disrupted_services: set[str] = field(default_factory=set)
@@ -58,7 +62,12 @@ def initial_state(
     no_green: bool = False,
     scenario: Scenario | Path | str | None = None,
 ) -> WorldState:
-    loaded = scenario if isinstance(scenario, Scenario) else load_scenario(scenario) if scenario else load_scenario()
+    if isinstance(scenario, Scenario):
+        loaded = scenario
+    elif scenario:
+        loaded = load_scenario(scenario)
+    else:
+        loaded = load_scenario()
     attacker = loaded.attacker
     state = WorldState(
         seed=seed,

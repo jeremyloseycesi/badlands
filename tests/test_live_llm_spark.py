@@ -20,7 +20,7 @@ pytestmark = pytest.mark.skipif(
 def _endpoint_available(url: str) -> bool:
     try:
         urllib.request.urlopen(f"{url.rstrip('/')}/models", timeout=2).read()
-    except (OSError, urllib.error.URLError):
+    except OSError:
         return False
     return True
 
@@ -36,6 +36,6 @@ def test_live_green_defender_attacker_smoke(tmp_path):
             pytest.skip(f"{cls.role} live LLM endpoint is not reachable: {base_url}")
         try:
             decision = cls(cache_dir=tmp_path, seed=1).decide(obs)
-        except (InvalidLLMDecision, ValueError) as exc:
+        except InvalidLLMDecision as exc:
             pytest.skip(f"{cls.role} live LLM endpoint did not satisfy decision schema: {exc}")
         assert decision.action in cls.actions

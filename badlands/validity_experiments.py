@@ -31,6 +31,13 @@ PLANNED_ABLATIONS = (
 )
 ALL_ABLATIONS = CURRENT_ABLATIONS + PLANNED_ABLATIONS
 
+# Issue 1: Define constant for duplicated literal
+BASELINE_GREATER_THAN_ABLATION = "baseline > ablation"
+ABLATION_GREATER_THAN_BASELINE = "ablation > baseline"
+
+# Issue 4: Tolerance for floating point comparisons
+FLOAT_TOLERANCE = 1e-9
+
 
 @dataclass(frozen=True)
 class DirectionalCheck:
@@ -59,7 +66,7 @@ ABLATIONS: dict[str, AblationSpec] = {
         virtualization_or_modeling_gap="sequence/reward modelling",
         supported=True,
         ablation_overrides={"no_persistence": True},
-        checks=(DirectionalCheck("persistence_minutes", "score", "baseline > ablation"),),
+        checks=(DirectionalCheck("persistence_minutes", "score", BASELINE_GREATER_THAN_ABLATION),),
     ),
     "magic_observations": AblationSpec(
         name="magic_observations",
@@ -68,7 +75,7 @@ ABLATIONS: dict[str, AblationSpec] = {
         supported=True,
         baseline_overrides={"defender": "alert_label"},
         ablation_overrides={"defender": "alert_label", "magic_observations": True},
-        checks=(DirectionalCheck("true_positive_actions", "score", "ablation > baseline"),),
+        checks=(DirectionalCheck("true_positive_actions", "score", ABLATION_GREATER_THAN_BASELINE),),
     ),
     "no_green_users": AblationSpec(
         name="no_green_users",
@@ -77,7 +84,7 @@ ABLATIONS: dict[str, AblationSpec] = {
         supported=True,
         baseline_overrides={"defender": "isolate_everything"},
         ablation_overrides={"defender": "isolate_everything", "no_green": True},
-        checks=(DirectionalCheck("mission_tasks_failed", "score", "baseline > ablation"),),
+        checks=(DirectionalCheck("mission_tasks_failed", "score", BASELINE_GREATER_THAN_ABLATION),),
     ),
     "no_benign_noise": AblationSpec(
         name="no_benign_noise",
@@ -86,9 +93,9 @@ ABLATIONS: dict[str, AblationSpec] = {
         supported=True,
         ablation_overrides={"no_noise": True},
         checks=(
-            DirectionalCheck("false_positive_actions", "score", "baseline > ablation"),
-            DirectionalCheck("analyst_minutes", "score", "baseline > ablation"),
-            DirectionalCheck("alert_count", "trace", "baseline > ablation"),
+            DirectionalCheck("false_positive_actions", "score", BASELINE_GREATER_THAN_ABLATION),
+            DirectionalCheck("analyst_minutes", "score", BASELINE_GREATER_THAN_ABLATION),
+            DirectionalCheck("alert_count", "trace", BASELINE_GREATER_THAN_ABLATION),
         ),
     ),
     "perfect_sensors": AblationSpec(
@@ -98,9 +105,9 @@ ABLATIONS: dict[str, AblationSpec] = {
         supported=True,
         ablation_overrides={"perfect_sensors": True},
         checks=(
-            DirectionalCheck("sensor_dropped_count", "trace", "baseline > ablation"),
-            DirectionalCheck("sensor_delayed_count", "trace", "baseline > ablation"),
-            DirectionalCheck("first_alert_timestamp", "trace", "baseline > ablation"),
+            DirectionalCheck("sensor_dropped_count", "trace", BASELINE_GREATER_THAN_ABLATION),
+            DirectionalCheck("sensor_delayed_count", "trace", BASELINE_GREATER_THAN_ABLATION),
+            DirectionalCheck("first_alert_timestamp", "trace", BASELINE_GREATER_THAN_ABLATION),
         ),
     ),
     "instant_actions": AblationSpec(
@@ -265,9 +272,18 @@ def _run_case(
     events = load_trace(trace_path)
     score_snapshots = [event for event in events if event["type"] == "score_snapshot"]
     replay_score = derive_scores(events)
-    score_snapshot = {key: value for key, value in score_snapshots[-1]["payload"].items() if key != "evidence"} if score_snapshots else {}
+    # Issue 3: Extract nested conditional expression
+    score_snapshot = {}
+    if score_snapshots:
+        score_snapshot = {key: value for key, value in score_snapshots[-1]["payload"].items() if key != "evidence"}
     replay_ok = bool(score_snapshots) and replay_score == score_snapshot == score
     trace_metrics = _trace_metrics(events)
+    # Issue 3: Extract nested conditional expression
+    score_evidence_missing = []
+    if score_snapshots:
+        score_evidence_missing = _missing_score_evidence(score_snapshots[-1]["payload"])
+    else:
+        score_evidence_missing = list(score)
     return {
         "name": case_name,
         "seed": seed,
@@ -276,7 +292,7 @@ def _run_case(
         "trace_metrics": trace_metrics,
         "replay": {"ok": replay_ok, "score": replay_score},
         "score_snapshot_present": bool(score_snapshots),
-        "score_evidence_missing_fields": _missing_score_evidence(score_snapshots[-1]["payload"]) if score_snapshots else list(score),
+        "score_evidence_missing_fields": score_evidence_missing,
         "observation_leak_check": _observation_leak_check(events),
         "overrides": {key: value for key, value in overrides.items() if key != "defender" or value != args.defender},
     }
@@ -340,30 +356,17 @@ def _unimplemented_result(spec: AblationSpec, seeds: list[int]) -> dict[str, Any
 
 
 def _evaluate_check(check: DirectionalCheck, runs: list[dict[str, Any]]) -> dict[str, Any]:
+    # Issue 2: Reduce cognitive complexity by extracting helper function
     key = "deltas" if check.source == "score" else "trace_metric_deltas"
     deltas = [float(run[key].get(check.metric, 0.0) or 0.0) for run in runs]
     aggregate = round(sum(deltas) / len(deltas), 6) if deltas else 0.0
-    baseline_values = [
-        float(
-            (run["baseline_score"] if check.source == "score" else run["baseline_trace_metrics"]).get(
-                check.metric,
-                0.0,
-            )
-            or 0.0
-        )
-        for run in runs
-    ]
-    ablation_values = [
-        float(
-            (run["score"] if check.source == "score" else run["trace_metrics"]).get(
-                check.metric,
-                0.0,
-            )
-            or 0.0
-        )
-        for run in runs
-    ]
-    if max([*baseline_values, *ablation_values], default=0.0) == 0.0:
+    
+    baseline_values = _extract_metric_values(runs, check.metric, check.source, is_baseline=True)
+    ablation_values = _extract_metric_values(runs, check.metric, check.source, is_baseline=False)
+    
+    max_value = max([*baseline_values, *ablation_values], default=0.0)
+    # Issue 4: Use tolerance for floating point comparison
+    if abs(max_value) < FLOAT_TOLERANCE:
         status = "inconclusive"
     elif _direction_passes(check.expected, aggregate, check.minimum_delta):
         status = "pass"
@@ -379,10 +382,22 @@ def _evaluate_check(check: DirectionalCheck, runs: list[dict[str, Any]]) -> dict
     }
 
 
+def _extract_metric_values(runs: list[dict[str, Any]], metric: str, source: str, is_baseline: bool) -> list[float]:
+    """Helper function to extract metric values from runs (reduces cognitive complexity)."""
+    score_key = "baseline_score" if is_baseline else "score"
+    trace_key = "baseline_trace_metrics" if is_baseline else "trace_metrics"
+    data_key = score_key if source == "score" else trace_key
+    
+    return [
+        float(run[data_key].get(metric, 0.0) or 0.0)
+        for run in runs
+    ]
+
+
 def _direction_passes(expected: str, aggregate: float, minimum_delta: float) -> bool:
-    if expected == "baseline > ablation":
+    if expected == BASELINE_GREATER_THAN_ABLATION:
         return aggregate > minimum_delta
-    if expected == "ablation > baseline":
+    if expected == ABLATION_GREATER_THAN_BASELINE:
         return aggregate < -minimum_delta
     raise ValueError(f"unsupported expectation {expected}")
 

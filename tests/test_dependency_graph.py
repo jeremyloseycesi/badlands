@@ -12,6 +12,10 @@ from badlands.core.observations import attacker_view, defender_view, green_view
 from badlands.core.state import User
 from badlands.core.trace import load_trace
 
+# Constants for duplicated literals
+SERVICE_FILE_SHARE = "service:file_share"
+EVENT_REASON = "event.reason"
+
 
 def _single_alice(env: MissionDeskEnv) -> None:
     env.state.users = {"alice": User("alice", "ws-alice")}
@@ -26,7 +30,7 @@ def test_upstream_degradation_changes_downstream_mission_outcome(tmp_path: Path)
 
     degraded = MissionDeskEnv(tmp_path / "degraded.jsonl", seed=1, no_green=True)
     _single_alice(degraded)
-    degraded._set_dependency_state("service:file_share", DEGRADED, "test_file_share_degraded")
+    degraded._set_dependency_state(SERVICE_FILE_SHARE, DEGRADED, "test_file_share_degraded")
     degraded.green_task(0)
     degraded_score = degraded.run(5)
 
@@ -37,13 +41,13 @@ def test_upstream_degradation_changes_downstream_mission_outcome(tmp_path: Path)
     failed = [e for e in events if e["type"] == "mission_task_event" and e["payload"].get("status") == "failed"][-1]
     evidence = [e for e in events if e["event_id"] in set(failed["payload"]["source_event_ids"])]
     assert any(e["type"] == "dependency_state_changed" and e["payload"]["ref"] == "file_share" for e in events)
-    assert any(e["payload"].get("category") == "service" and e["payload"]["ecs"].get("event.reason") == "dependency_degraded" for e in evidence)
+    assert any(e["payload"].get("category") == "service" and e["payload"]["ecs"].get(EVENT_REASON) == "dependency_degraded" for e in evidence)
 
 
 def test_recovery_changes_later_mission_outcome(tmp_path: Path):
     env = MissionDeskEnv(tmp_path / "recovery.jsonl", seed=1, no_green=True)
     _single_alice(env)
-    env._set_dependency_state("service:file_share", DEGRADED, "test_file_share_degraded")
+    env._set_dependency_state(SERVICE_FILE_SHARE, DEGRADED, "test_file_share_degraded")
     env.green_task(0)
     env.defender("rollback", {"target": "file_share"})
     env.schedule(5, lambda: env.green_task(1))
@@ -100,7 +104,7 @@ def test_attacker_induced_degradation_changes_mission_and_security_score(tmp_pat
 
 def test_score_evidence_cites_dependency_events(tmp_path: Path):
     env = MissionDeskEnv(tmp_path / "evidence.jsonl", seed=1, no_green=True)
-    env._set_dependency_state("service:file_share", UNAVAILABLE, "test_file_share_unavailable")
+    env._set_dependency_state(SERVICE_FILE_SHARE, UNAVAILABLE, "test_file_share_unavailable")
     score = env.run(5)
     events = load_trace(tmp_path / "evidence.jsonl")
     snap = [e for e in events if e["type"] == "score_snapshot"][-1]["payload"]
@@ -112,7 +116,7 @@ def test_score_evidence_cites_dependency_events(tmp_path: Path):
 def test_dependency_truth_does_not_leak_to_attacker_or_green(tmp_path: Path):
     env = MissionDeskEnv(tmp_path / "observations.jsonl", seed=1, no_green=True)
     _single_alice(env)
-    env._set_dependency_state("service:file_share", DEGRADED, "test_file_share_degraded")
+    env._set_dependency_state(SERVICE_FILE_SHARE, DEGRADED, "test_file_share_degraded")
     env.attacker("scan_network")
     env.green_task(0)
     env.run(10)
@@ -122,7 +126,7 @@ def test_dependency_truth_does_not_leak_to_attacker_or_green(tmp_path: Path):
     assert defender["service_inventory"]
 
     assert "depends_on" not in str(attacker_view(events))
-    assert "service:file_share" not in str(attacker_view(events))
+    assert SERVICE_FILE_SHARE not in str(attacker_view(events))
     assert "depends_on" not in str(green_view(events))
     assert "dependency_status" not in str(green_view(events))
     assert "file_share" not in str(green_view(events))
@@ -132,21 +136,21 @@ def test_dependency_truth_does_not_leak_to_attacker_or_green(tmp_path: Path):
 def test_defender_observation_uses_artifacts_not_raw_dependency_events(tmp_path: Path):
     env = MissionDeskEnv(tmp_path / "defender-artifacts.jsonl", seed=1, no_green=True)
     _single_alice(env)
-    env._set_dependency_state("service:file_share", DEGRADED, "test_file_share_degraded")
+    env._set_dependency_state(SERVICE_FILE_SHARE, DEGRADED, "test_file_share_degraded")
     env.green_task(0)
     env.run(5)
 
     obs = defender_view(load_trace(tmp_path / "defender-artifacts.jsonl"))
     assert obs["telemetry"]
     assert not obs["service_health"]
-    assert "service:file_share" not in str(obs)
+    assert SERVICE_FILE_SHARE not in str(obs)
     assert "dependency_state_changed" not in str(obs)
 
 
 def test_degraded_dependency_reason_is_not_mislabelled_service_isolated(tmp_path: Path):
     env = MissionDeskEnv(tmp_path / "reason.jsonl", seed=1, no_green=True)
     _single_alice(env)
-    env._set_dependency_state("service:file_share", DEGRADED, "test_file_share_degraded")
+    env._set_dependency_state(SERVICE_FILE_SHARE, DEGRADED, "test_file_share_degraded")
     env.green_task(0)
     env.run(5)
 
@@ -157,5 +161,5 @@ def test_degraded_dependency_reason_is_not_mislabelled_service_isolated(tmp_path
         and e["payload"].get("category") == "service"
         and e["payload"]["ecs"].get("event.action") == "mission_task"
     ]
-    assert [event["event.reason"] for event in service_events].count("dependency_degraded") == 1
-    assert "service_isolated" not in [event["event.reason"] for event in service_events]
+    assert [event[EVENT_REASON] for event in service_events].count("dependency_degraded") == 1
+    assert "service_isolated" not in [event[EVENT_REASON] for event in service_events]

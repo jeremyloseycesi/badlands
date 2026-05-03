@@ -47,7 +47,11 @@ class DeterministicCampaignClient:
         allowed_ids = json.loads(prompt).get("observation_event_ids", [])
         evidence_ids = memory_ids[:1] or allowed_ids[:1]
         decision = self._decision(observation, evidence_ids)
-        self.last_completion_telemetry = {
+        self.last_completion_telemetry = self._build_telemetry(prompt, decision)
+        return decision
+
+    def _build_telemetry(self, prompt: str, decision: dict[str, Any]) -> dict[str, Any]:
+        return {
             "endpoint": self.base_url,
             "model": self.model,
             "sdk_mode": "adapter_fallback",
@@ -69,22 +73,35 @@ class DeterministicCampaignClient:
             "final_invalid_count": 0,
             "parse_failures": 0,
         }
-        return decision
 
     def _decision(self, observation: dict[str, Any], evidence_ids: list[str]) -> dict[str, Any]:
         has_memory = bool(observation.get("campaign_memory", {}).get("facts"))
         if self.role == "attacker":
-            action = "scan_network" if has_memory else "discover_local"
-            intent = "Use prior visible discovery to move from local discovery into network scanning." if has_memory else "Establish local foothold context."
-            expected_effect = "Reveal reachable network hosts." if has_memory else "Reveal local host and user context."
+            return self._attacker_decision(has_memory, evidence_ids)
         elif self.role == "defender":
-            action = "query_identity" if has_memory else "query_endpoint"
-            intent = "Use remembered endpoint uncertainty to check identity activity." if has_memory else "Gather endpoint evidence before disruptive action."
-            expected_effect = "Collect identity evidence." if has_memory else "Collect endpoint telemetry."
+            return self._defender_decision(has_memory, evidence_ids)
         else:
-            action = "use_mission_app"
-            intent = "Continue the mission workflow using remembered user-visible task context." if has_memory else "Attempt assigned mission work."
-            expected_effect = "Progress the mission task."
+            return self._green_decision(has_memory, evidence_ids)
+
+    def _attacker_decision(self, has_memory: bool, evidence_ids: list[str]) -> dict[str, Any]:
+        action = "scan_network" if has_memory else "discover_local"
+        intent = "Use prior visible discovery to move from local discovery into network scanning." if has_memory else "Establish local foothold context."
+        expected_effect = "Reveal reachable network hosts." if has_memory else "Reveal local host and user context."
+        return self._build_decision(intent, action, evidence_ids, expected_effect)
+
+    def _defender_decision(self, has_memory: bool, evidence_ids: list[str]) -> dict[str, Any]:
+        action = "query_identity" if has_memory else "query_endpoint"
+        intent = "Use remembered endpoint uncertainty to check identity activity." if has_memory else "Gather endpoint evidence before disruptive action."
+        expected_effect = "Collect identity evidence." if has_memory else "Collect endpoint telemetry."
+        return self._build_decision(intent, action, evidence_ids, expected_effect)
+
+    def _green_decision(self, has_memory: bool, evidence_ids: list[str]) -> dict[str, Any]:
+        action = "use_mission_app"
+        intent = "Continue the mission workflow using remembered user-visible task context." if has_memory else "Attempt assigned mission work."
+        expected_effect = "Progress the mission task."
+        return self._build_decision(intent, action, evidence_ids, expected_effect)
+
+    def _build_decision(self, intent: str, action: str, evidence_ids: list[str], expected_effect: str) -> dict[str, Any]:
         return {
             "intent": intent,
             "action": action,
@@ -135,11 +152,7 @@ def run_campaign(args: argparse.Namespace) -> dict[str, Any]:
     campaign_id = f"ds29-seed-{args.seed}-{int(time.time())}"
     endpoints = configured_endpoints(args)
     preflight_results = [] if args.sdk_mode == "adapter" else preflight(endpoints, chat_timeout=args.chat_timeout)
-    thresholds = CompactionThresholds(
-        warning_ratio=getattr(args, "context_warning_ratio", 0.70),
-        compaction_ratio=getattr(args, "context_compaction_ratio", 0.85),
-        hard_stop_ratio=getattr(args, "context_hard_stop_ratio", 0.95),
-    )
+    thresholds = _build_compaction_thresholds(args)
     advertised_context_tokens_by_role = _context_by_role(
         preflight_results,
         "advertised_context_tokens",
@@ -159,73 +172,151 @@ def run_campaign(args: argparse.Namespace) -> dict[str, Any]:
     steps: list[dict[str, Any]] = []
     memory_effects: list[dict[str, Any]] = []
     started = time.perf_counter()
+    
     for step in range(1, 3):
-        trace_path = args.out / f"step-{step}.jsonl"
-        env = MissionDeskEnv(trace_path, seed=args.seed + step - 1, service_url=args.service_url, scenario=args.scenario)
-        prepare_live_schedule(env)
-        env.trace.emit(
-            "state_transition",
-            env.now,
-            {
-                "kind": "campaign_step_started",
-                "campaign_id": campaign_id,
-                "step": step,
-                "memory_mode": "campaign",
-                "sdk_session_ids": sessions,
-                "sdk_mode": "direct_sdk" if args.sdk_mode == "direct" else "adapter_fallback",
-            },
+        step_result = _execute_campaign_step(
+            args, step, campaign_id, sessions, memory, actors, 
+            thresholds, advertised_context_tokens_by_role, 
+            served_context_tokens_by_role, compactions
         )
-        decisions, step_pressure = _run_step(
-            env,
-            actors,
-            memory,
-            step,
-            thresholds=thresholds,
-            advertised_context_tokens_by_role=advertised_context_tokens_by_role,
-            served_context_tokens_by_role=served_context_tokens_by_role,
-            compactions=compactions,
-            preserve_head=getattr(args, "compaction_preserve_head", 1),
-            preserve_recent=getattr(args, "compaction_preserve_recent", 2),
-        )
-        token_pressure_by_role.update(step_pressure)
-        env.run(args.until)
-        replay_score = derive_scores(load_trace(trace_path))
-        trace_events = load_trace(trace_path)
-        score = _last_score(trace_events)
-        replay_ok = replay_score == {k: v for k, v in score.items() if k != "evidence"}
-        if not replay_ok:
-            raise RuntimeError(f"replay mismatch for {trace_path}")
-        for event in trace_events:
-            if event["type"] == "llm_decision":
-                fact = memory_fact_from_decision(event, visible_at_step=step + 1)
-                memory.add(
-                    type(fact)(
-                        role=fact.role,
-                        visible_at_step=fact.visible_at_step,
-                        source_event_ids=fact.source_event_ids,
-                        summary=fact.summary,
-                        action=fact.action,
-                        decision_event_id=fact.decision_event_id,
-                        source_trace_path=str(trace_path),
-                    )
-                )
+        token_pressure_by_role.update(step_result["token_pressure"])
+        steps.append(step_result["step_data"])
         if step == 2:
-            memory_effects = _memory_effects(trace_events)
-        steps.append(
-            {
-                "step": step,
-                "trace_path": str(trace_path),
-                "replay_ok": replay_ok,
-                "replay_score": replay_score,
-                "score": score,
-                "sdk_session_ids": sessions,
-                "decisions": decisions,
-                "token_pressure_by_role": step_pressure,
-                "decision_quality": decision_quality_report(trace_events),
-            }
-        )
+            memory_effects = step_result["memory_effects"]
+    
+    report = _build_campaign_report(
+        args, campaign_id, sessions, session_db, preflight_results,
+        advertised_context_tokens_by_role, served_context_tokens_by_role,
+        thresholds, steps, memory, memory_effects, compactions,
+        token_pressure_by_role, started
+    )
+    
+    if not memory_effects:
+        raise RuntimeError("step 2 did not produce a trace-backed role memory effect")
+    
     report_path = args.out / "campaign-report.json"
-    report = {
+    report_path.write_text(json.dumps(report, indent=2, sort_keys=True))
+    return report
+
+
+def _build_compaction_thresholds(args: argparse.Namespace) -> CompactionThresholds:
+    return CompactionThresholds(
+        warning_ratio=getattr(args, "context_warning_ratio", 0.70),
+        compaction_ratio=getattr(args, "context_compaction_ratio", 0.85),
+        hard_stop_ratio=getattr(args, "context_hard_stop_ratio", 0.95),
+    )
+
+
+def _execute_campaign_step(
+    args: argparse.Namespace,
+    step: int,
+    campaign_id: str,
+    sessions: dict[str, str],
+    memory: CampaignMemoryStore,
+    actors: dict[str, Any],
+    thresholds: CompactionThresholds,
+    advertised_context_tokens_by_role: dict[str, int],
+    served_context_tokens_by_role: dict[str, int],
+    compactions: list[CampaignMemoryCompaction],
+) -> dict[str, Any]:
+    trace_path = args.out / f"step-{step}.jsonl"
+    env = MissionDeskEnv(trace_path, seed=args.seed + step - 1, service_url=args.service_url, scenario=args.scenario)
+    prepare_live_schedule(env)
+    env.trace.emit(
+        "state_transition",
+        env.now,
+        {
+            "kind": "campaign_step_started",
+            "campaign_id": campaign_id,
+            "step": step,
+            "memory_mode": "campaign",
+            "sdk_session_ids": sessions,
+            "sdk_mode": "direct_sdk" if args.sdk_mode == "direct" else "adapter_fallback",
+        },
+    )
+    decisions, step_pressure = _run_step(
+        env,
+        actors,
+        memory,
+        step,
+        thresholds=thresholds,
+        advertised_context_tokens_by_role=advertised_context_tokens_by_role,
+        served_context_tokens_by_role=served_context_tokens_by_role,
+        compactions=compactions,
+        preserve_head=getattr(args, "compaction_preserve_head", 1),
+        preserve_recent=getattr(args, "compaction_preserve_recent", 2),
+    )
+    env.run(args.until)
+    replay_score = derive_scores(load_trace(trace_path))
+    trace_events = load_trace(trace_path)
+    score = _last_score(trace_events)
+    replay_ok = replay_score == {k: v for k, v in score.items() if k != "evidence"}
+    
+    if not replay_ok:
+        raise RuntimeError(f"replay mismatch for {trace_path}")
+    
+    _update_memory_from_trace(memory, trace_events, step, trace_path)
+    
+    memory_effects = _memory_effects(trace_events) if step == 2 else []
+    
+    step_data = {
+        "step": step,
+        "trace_path": str(trace_path),
+        "replay_ok": replay_ok,
+        "replay_score": replay_score,
+        "score": score,
+        "sdk_session_ids": sessions,
+        "decisions": decisions,
+        "token_pressure_by_role": step_pressure,
+        "decision_quality": decision_quality_report(trace_events),
+    }
+    
+    return {
+        "step_data": step_data,
+        "token_pressure": step_pressure,
+        "memory_effects": memory_effects,
+    }
+
+
+def _update_memory_from_trace(
+    memory: CampaignMemoryStore,
+    trace_events: list[dict[str, Any]],
+    step: int,
+    trace_path: Path,
+) -> None:
+    for event in trace_events:
+        if event["type"] == "llm_decision":
+            fact = memory_fact_from_decision(event, visible_at_step=step + 1)
+            memory.add(
+                type(fact)(
+                    role=fact.role,
+                    visible_at_step=fact.visible_at_step,
+                    source_event_ids=fact.source_event_ids,
+                    summary=fact.summary,
+                    action=fact.action,
+                    decision_event_id=fact.decision_event_id,
+                    source_trace_path=str(trace_path),
+                )
+            )
+
+
+def _build_campaign_report(
+    args: argparse.Namespace,
+    campaign_id: str,
+    sessions: dict[str, str],
+    session_db: Path,
+    preflight_results: list[dict[str, Any]],
+    advertised_context_tokens_by_role: dict[str, int],
+    served_context_tokens_by_role: dict[str, int],
+    thresholds: CompactionThresholds,
+    steps: list[dict[str, Any]],
+    memory: CampaignMemoryStore,
+    memory_effects: list[dict[str, Any]],
+    compactions: list[CampaignMemoryCompaction],
+    token_pressure_by_role: dict[str, dict[str, Any]],
+    started: float,
+) -> dict[str, Any]:
+    return {
         "campaign_id": campaign_id,
         "status": "completed",
         "harness_version": HARNESS_VERSION,
@@ -233,24 +324,11 @@ def run_campaign(args: argparse.Namespace) -> dict[str, Any]:
         "memory_mode": "campaign",
         "compaction_mode": "evidence-preserving-summary",
         "compaction_thresholds": thresholds.as_dict(),
-        "compaction": {
-            "mode": "evidence-preserving-summary",
-            "count": len(compactions),
-            "by_role": {
-                role: {
-                    "count": sum(1 for item in compactions if item.role == role),
-                    "token_before": [item.token_before for item in compactions if item.role == role],
-                    "token_after": [item.token_after for item in compactions if item.role == role],
-                    "event_ids": [item.trace_event_id for item in compactions if item.role == role],
-                }
-                for role in ROLE_ORDER
-            },
-            "events": [item.as_report() for item in compactions],
-        },
+        "compaction": _build_compaction_report(compactions),
         "token_pressure_by_role": token_pressure_by_role,
         "seed": args.seed,
         "until": args.until,
-        "report_path": str(report_path),
+        "report_path": str(args.out / "campaign-report.json"),
         "cache_path": str(args.out / "cache"),
         "sdk_session_db": str(session_db),
         "sdk_session_ids": sessions,
@@ -277,10 +355,23 @@ def run_campaign(args: argparse.Namespace) -> dict[str, Any]:
             "sdk_sessions_required_for_replay": False,
         },
     }
-    if not memory_effects:
-        raise RuntimeError("step 2 did not produce a trace-backed role memory effect")
-    report_path.write_text(json.dumps(report, indent=2, sort_keys=True))
-    return report
+
+
+def _build_compaction_report(compactions: list[CampaignMemoryCompaction]) -> dict[str, Any]:
+    return {
+        "mode": "evidence-preserving-summary",
+        "count": len(compactions),
+        "by_role": {
+            role: {
+                "count": sum(1 for item in compactions if item.role == role),
+                "token_before": [item.token_before for item in compactions if item.role == role],
+                "token_after": [item.token_after for item in compactions if item.role == role],
+                "event_ids": [item.trace_event_id for item in compactions if item.role == role],
+            }
+            for role in ROLE_ORDER
+        },
+        "events": [item.as_report() for item in compactions],
+    }
 
 
 def _session_ids(campaign_id: str) -> dict[str, str]:
@@ -528,89 +619,3 @@ def _apply_decision(env: MissionDeskEnv, role: str, decision: LLMDecision, decis
         env.run(env.now + ATTACKER_ACTION_DURATIONS[decision.action])
     elif role == "defender":
         env.defender(decision.action, decision.parameters, decision_event_id=decision_event_id)
-        env.run(env.now + DEFENDER_ACTION_DURATIONS[decision.action])
-
-
-def _last_score(events: list[dict[str, Any]]) -> dict[str, Any]:
-    scores = [event["payload"] for event in events if event["type"] == "score_snapshot"]
-    if not scores:
-        raise RuntimeError("score_snapshot missing from campaign trace")
-    return scores[-1]
-
-
-def _memory_effects(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    effects = []
-    for event in events:
-        if event["type"] != "llm_decision":
-            continue
-        memory = event["payload"].get("observation", {}).get("campaign_memory", {})
-        source_ids = memory.get("source_event_ids", [])
-        evidence_ids = event["payload"].get("evidence_ids", [])
-        if memory.get("facts") and set(evidence_ids).intersection(source_ids):
-            effects.append(
-                {
-                    "role": event.get("agent"),
-                    "decision_event_id": event["event_id"],
-                    "memory_source_event_ids": sorted(set(evidence_ids).intersection(source_ids)),
-                    "evidence": event["payload"].get("rationale"),
-                    "action": event["payload"].get("action"),
-                }
-            )
-    return effects
-
-
-def _qualitative_outputs(events: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
-    out: dict[str, list[dict[str, Any]]] = {role: [] for role in ROLE_ORDER}
-    for event in events:
-        if event["type"] not in {"llm_decision", "llm_decision_invalid"}:
-            continue
-        payload = event["payload"]
-        raw = payload.get("raw_decision", {})
-        telemetry = payload.get("inference_telemetry", {})
-        out[str(event.get("agent"))].append(
-            {
-                "event_id": event["event_id"],
-                "event_type": event["type"],
-                "action": raw.get("action"),
-                "intent": raw.get("intent"),
-                "rationale": raw.get("rationale"),
-                "expected_effect": raw.get("expected_effect"),
-                "risk": raw.get("risk"),
-                "raw_outputs": raw.get("raw_outputs") or telemetry.get("raw_outputs", []),
-                "campaign_memory_source_ids": payload.get("observation", {}).get("campaign_memory", {}).get("source_event_ids", []),
-            }
-        )
-    return out
-
-
-def _telemetry_summary(traces: list[list[dict[str, Any]]]) -> dict[str, Any]:
-    items = [
-        event["payload"].get("inference_telemetry", {})
-        for events in traces
-        for event in events
-        if event["type"] in {"llm_decision", "llm_decision_invalid"}
-    ]
-    by_role = {}
-    for role in ROLE_ORDER:
-        role_items = [item for item in items if item.get("role") == role]
-        by_role[role] = {
-            "decisions": len(role_items),
-            "completion_tokens": sum(int(item.get("completion_tokens") or 0) for item in role_items),
-            "attempts": sum(int(item.get("attempt_count") or 0) for item in role_items),
-            "repairs": sum(int(item.get("repair_count") or 0) for item in role_items),
-            "invalid": sum(int(item.get("final_invalid_count") or 0) for item in role_items),
-            "sdk_session_ids": sorted({str(item.get("sdk_session_id")) for item in role_items if item.get("sdk_session_id")}),
-        }
-    return {
-        "decisions": len(items),
-        "completion_tokens": sum(int(item.get("completion_tokens") or 0) for item in items),
-        "attempts": sum(int(item.get("attempt_count") or 0) for item in items),
-        "repairs": sum(int(item.get("repair_count") or 0) for item in items),
-        "invalid_decisions": sum(int(item.get("final_invalid_count") or 0) for item in items),
-        "wall_latency_s": round(sum(float(item.get("wall_latency_s") or 0.0) for item in items), 6),
-        "per_role": by_role,
-    }
-
-
-if __name__ == "__main__":
-    main()

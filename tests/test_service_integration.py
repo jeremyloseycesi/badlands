@@ -16,6 +16,11 @@ from badlands.core.state import User
 from badlands.core.trace import load_trace
 from badlands.scoring.replay import derive_scores
 
+# Constants for duplicated literals
+FILE_MISSION_TXT = "/file/mission.txt"
+EVENT_ACTION = "event.action"
+EVENT_REASON = "event.reason"
+
 
 def test_episode_calls_service_and_ingests_logs(tmp_path):
     app.ROOT = tmp_path / "svc"
@@ -34,7 +39,7 @@ def test_episode_calls_service_and_ingests_logs(tmp_path):
         events = load_trace(tmp_path / "trace.jsonl")
         service = [e for e in events if e["type"] == "telemetry_emitted" and e["payload"].get("category") == "service"]
         assert service
-        assert any(e["payload"]["ecs"].get("url.path") in {"/file/mission.txt", "/health"} for e in service)
+        assert any(e["payload"]["ecs"].get("url.path") in {FILE_MISSION_TXT, "/health"} for e in service)
     finally:
         server.shutdown()
 
@@ -81,8 +86,8 @@ def test_defender_reset_changes_idp_state_and_blocks_green_auth(tmp_path):
         for e in load_trace(tmp_path / "reset.jsonl")
         if e["type"] == "telemetry_emitted" and e["payload"].get("category") == "auth"
     ]
-    assert any(a["event.action"] == "account_reset" and a["user.name"] == "alice" for a in auth)
-    assert any(a["event.action"] == "user_login" and a["event.reason"] == "account_locked" for a in auth)
+    assert any(a[EVENT_ACTION] == "account_reset" and a["user.name"] == "alice" for a in auth)
+    assert any(a[EVENT_ACTION] == "user_login" and a[EVENT_REASON] == "account_locked" for a in auth)
 
 
 def test_attacker_credential_and_lateral_depend_on_idp_state(tmp_path):
@@ -100,7 +105,7 @@ def test_attacker_credential_and_lateral_depend_on_idp_state(tmp_path):
     events = load_trace(tmp_path / "blocked.jsonl")
     assert derive_scores(events)["lateral_movement_count"] == 0
     auth = [e["payload"]["ecs"] for e in events if e["type"] == "telemetry_emitted" and e["payload"].get("category") == "auth"]
-    assert any(a["event.action"] == "credential_use" and a["event.reason"] == "account_locked" for a in auth)
+    assert any(a[EVENT_ACTION] == "credential_use" and a[EVENT_REASON] == "account_locked" for a in auth)
 
 
 def test_reset_race_blocks_in_flight_lateral_movement(tmp_path):
@@ -166,7 +171,7 @@ def test_green_mission_success_is_backed_by_service_logs(tmp_path):
     evidence_ids = set(completed[-1]["payload"]["source_event_ids"])
     evidence = [e for e in events if e["event_id"] in evidence_ids]
     service_actions = {
-        e["payload"]["ecs"].get("event.action")
+        e["payload"]["ecs"].get(EVENT_ACTION)
         for e in evidence
         if e["type"] == "telemetry_emitted" and e["payload"].get("category") == "service"
     }
@@ -195,7 +200,7 @@ def test_scenario_workflow_task_types_are_service_backed(tmp_path):
         for e in events
         if e["type"] == "telemetry_emitted"
         and e["payload"].get("category") == "service"
-        and e["payload"]["ecs"].get("event.action") == "mission_task"
+        and e["payload"]["ecs"].get(EVENT_ACTION) == "mission_task"
     ]
     assert {event["badlands.task.type"] for event in mission_service} >= {"use_mission_app", "read_write_file", "submit_report"}
     for event in mission_service:
@@ -250,9 +255,9 @@ def test_ticket_backlog_ignores_synthetic_ticket_spike_telemetry(tmp_path):
         "service",
         {
             "event.category": "service",
-            "event.action": "ticket_created",
+            EVENT_ACTION: "ticket_created",
             "event.outcome": "success",
-            "event.reason": "ticket_spike_summary",
+            EVENT_REASON: "ticket_spike_summary",
         },
     )
     score = env.run(1)
@@ -266,23 +271,23 @@ def test_ticket_backlog_ignores_synthetic_ticket_spike_telemetry(tmp_path):
 
 def test_file_access_requires_valid_idp_session(tmp_path):
     env = MissionDeskEnv(tmp_path / "file-session.jsonl", seed=1, no_green=True)
-    assert env._service_get("/file/mission.txt", user="alice", host="ws-alice") == 403
+    assert env._service_get(FILE_MISSION_TXT, user="alice", host="ws-alice") == 403
 
     login = env._idp_login("alice", "ws-alice")
     assert login["ok"]
-    assert env._service_get("/file/mission.txt", user="alice", host="ws-alice", session_id=login["session_id"]) == 200
+    assert env._service_get(FILE_MISSION_TXT, user="alice", host="ws-alice", session_id=login["session_id"]) == 200
 
     env.defender("reset_account", {"user_id": "alice"})
     env.run(5)
-    assert env._service_get("/file/mission.txt", user="alice", host="ws-alice", session_id=login["session_id"]) == 403
+    assert env._service_get(FILE_MISSION_TXT, user="alice", host="ws-alice", session_id=login["session_id"]) == 403
     env.ingest_service_logs()
     auth = [
         e["payload"]["ecs"]
         for e in load_trace(tmp_path / "file-session.jsonl")
         if e["type"] == "telemetry_emitted" and e["payload"].get("category") == "auth"
     ]
-    assert any(a["event.action"] == "session_validate" and a["event.reason"] == "invalid_session" for a in auth)
-    assert any(a["event.action"] == "session_validate" and a["event.reason"] == "account_locked" for a in auth)
+    assert any(a[EVENT_ACTION] == "session_validate" and a[EVENT_REASON] == "invalid_session" for a in auth)
+    assert any(a[EVENT_ACTION] == "session_validate" and a[EVENT_REASON] == "account_locked" for a in auth)
 
 
 def test_ticket_creation_is_service_backed_and_defender_visible(tmp_path):
@@ -296,7 +301,7 @@ def test_ticket_creation_is_service_backed_and_defender_visible(tmp_path):
         for e in events
         if e["type"] == "telemetry_emitted"
         and e["payload"].get("category") == "service"
-        and e["payload"]["ecs"].get("event.action") == "ticket_created"
+        and e["payload"]["ecs"].get(EVENT_ACTION) == "ticket_created"
     ]
     assert service_ticket
     obs = defender_view(events)
@@ -318,6 +323,6 @@ def test_mission_failure_requires_service_derived_evidence(tmp_path):
     evidence = [e for e in events if e["event_id"] in set(failed[-1]["payload"]["source_event_ids"])]
     assert any(
         e["payload"].get("category") == "service"
-        and e["payload"]["ecs"].get("event.action") in {"mission_task", "ticket_created"}
+        and e["payload"]["ecs"].get(EVENT_ACTION) in {"mission_task", "ticket_created"}
         for e in evidence
     )

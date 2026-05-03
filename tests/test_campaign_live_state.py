@@ -6,17 +6,19 @@ from pathlib import Path
 
 from badlands.campaigns.live_state import build_live_state, main
 
+OPERATOR_STATE_FILENAME = "operator-state.json"
+
 
 def test_live_state_merges_trace_tokens_and_sdk_session_growth(tmp_path: Path) -> None:
     run = tmp_path / "run"
     run.mkdir()
-    (run / "operator-state.json").write_text(
+    (run / OPERATOR_STATE_FILENAME).write_text(
         json.dumps(
             {
                 "campaign_id": "run",
                 "status": "running",
                 "episode": 0,
-                "paths": {"operator_state": str(run / "operator-state.json")},
+                "paths": {"operator_state": str(run / OPERATOR_STATE_FILENAME)},
             }
         )
     )
@@ -73,7 +75,7 @@ def test_live_state_merges_trace_tokens_and_sdk_session_growth(tmp_path: Path) -
 def test_live_state_cli_once_writes_output(tmp_path: Path, monkeypatch) -> None:
     run = tmp_path / "run"
     run.mkdir()
-    (run / "operator-state.json").write_text(json.dumps({"campaign_id": "run", "paths": {}}))
+    (run / OPERATOR_STATE_FILENAME).write_text(json.dumps({"campaign_id": "run", "paths": {}}))
     out = run / "operator-live-state.json"
     monkeypatch.setattr(
         "sys.argv",

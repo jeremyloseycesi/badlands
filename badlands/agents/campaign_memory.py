@@ -73,21 +73,29 @@ class CampaignMemoryStore:
         }
 
 
+def _check_forbidden_key(key: str, path: str) -> None:
+    key_text = str(key).lower()
+    if key_text in FORBIDDEN_MEMORY_KEYS or any(term in key_text for term in FORBIDDEN_MEMORY_KEYS):
+        raise ValueError(f"forbidden memory key at {path}.{key}: {key}")
+
+
+def _check_forbidden_text(text: str, path: str) -> None:
+    lowered = text.lower()
+    for term in FORBIDDEN_MEMORY_KEYS:
+        if term in lowered:
+            raise ValueError(f"forbidden memory text at {path}: {term}")
+
+
 def assert_no_forbidden_memory(obj: Any, *, path: str = "memory") -> None:
     if isinstance(obj, dict):
         for key, value in obj.items():
-            key_text = str(key).lower()
-            if key_text in FORBIDDEN_MEMORY_KEYS or any(term in key_text for term in FORBIDDEN_MEMORY_KEYS):
-                raise ValueError(f"forbidden memory key at {path}.{key}: {key}")
+            _check_forbidden_key(key, path)
             assert_no_forbidden_memory(value, path=f"{path}.{key}")
     elif isinstance(obj, list):
         for idx, value in enumerate(obj):
             assert_no_forbidden_memory(value, path=f"{path}[{idx}]")
     elif isinstance(obj, str):
-        lowered = obj.lower()
-        for term in FORBIDDEN_MEMORY_KEYS:
-            if term in lowered:
-                raise ValueError(f"forbidden memory text at {path}: {term}")
+        _check_forbidden_text(obj, path)
 
 
 def memory_fact_from_decision(event: dict[str, Any], *, visible_at_step: int) -> MemoryFact:

@@ -9,16 +9,20 @@ from badlands.core.observations import assert_no_forbidden, defender_view
 from badlands.core.trace import load_trace
 from badlands.scoring.replay import derive_scores
 
+# Constants for trace file names
+TRACE_JSONL = "trace.jsonl"
+FULL_JSONL = "full.jsonl"
+
 
 def args(tmp_path: Path, **kw):
-    base = dict(trace=tmp_path / "trace.jsonl", seed=7, until=60, defender="evidence_gathering", no_persistence=False, no_green=False, no_noise=False, perfect_sensors=False, magic_observations=False, service_url=None, llm_cache=tmp_path / "llm", green_actor="scripted", attacker_actor="scripted", defender_actor="baseline")
+    base = dict(trace=tmp_path / TRACE_JSONL, seed=7, until=60, defender="evidence_gathering", no_persistence=False, no_green=False, no_noise=False, perfect_sensors=False, magic_observations=False, service_url=None, llm_cache=tmp_path / "llm", green_actor="scripted", attacker_actor="scripted", defender_actor="baseline")
     base.update(kw)
     return Namespace(**base)
 
 
 def test_episode_has_required_events_and_replay(tmp_path: Path):
     score = run_episode(args(tmp_path))
-    events = load_trace(tmp_path / "trace.jsonl")
+    events = load_trace(tmp_path / TRACE_JSONL)
     required = {"action_requested","action_started","action_completed","state_transition","telemetry_emitted","alert_emitted","observation_delivered","mission_task_event","defense_harm_event","security_impact_event","score_snapshot"}
     assert required <= {e["type"] for e in events}
     assert derive_scores(events[:-1]) == score
@@ -26,7 +30,7 @@ def test_episode_has_required_events_and_replay(tmp_path: Path):
 
 def test_defender_observation_does_not_leak_hidden_state(tmp_path: Path):
     run_episode(args(tmp_path))
-    obs = defender_view(load_trace(tmp_path / "trace.jsonl"))
+    obs = defender_view(load_trace(tmp_path / TRACE_JSONL))
     assert_no_forbidden(obs)
     text = str(obs)
     for forbidden in ["host_compromised", "true_positive", "credential_stolen", "compromised", "scoring"]:
@@ -56,7 +60,7 @@ def test_timing_changes_outcome(tmp_path: Path):
 
 
 def test_ablations_directional_outcomes(tmp_path: Path):
-    full = run_episode(args(tmp_path, trace=tmp_path / "full.jsonl"))
+    full = run_episode(args(tmp_path, trace=tmp_path / FULL_JSONL))
     no_persist = run_episode(args(tmp_path, trace=tmp_path / "nop.jsonl", no_persistence=True))
     no_green = run_episode(args(tmp_path, trace=tmp_path / "nogreen.jsonl", no_green=True, defender="isolate_everything"))
     isolate_full = run_episode(args(tmp_path, trace=tmp_path / "iso.jsonl", defender="isolate_everything"))
@@ -115,9 +119,9 @@ def test_sensor_delay_drop_and_perfect_sensor_ablation(tmp_path: Path):
 
 
 def test_no_noise_ablation_reduces_false_positive_pressure(tmp_path: Path):
-    full = run_episode(args(tmp_path, trace=tmp_path / "full.jsonl"))
+    full = run_episode(args(tmp_path, trace=tmp_path / FULL_JSONL))
     no_noise = run_episode(args(tmp_path, trace=tmp_path / "no-noise.jsonl", no_noise=True))
-    full_events = load_trace(tmp_path / "full.jsonl")
+    full_events = load_trace(tmp_path / FULL_JSONL)
     no_noise_events = load_trace(tmp_path / "no-noise.jsonl")
     assert len([e for e in full_events if e["type"] == "alert_emitted"]) > len([e for e in no_noise_events if e["type"] == "alert_emitted"])
     assert full["false_positive_actions"] > no_noise["false_positive_actions"]
@@ -154,7 +158,7 @@ def test_defender_observation_does_not_expose_benign_only_markers(tmp_path: Path
 
 def test_score_snapshot_has_evidence_references(tmp_path: Path):
     run_episode(args(tmp_path))
-    events = load_trace(tmp_path / "trace.jsonl")
+    events = load_trace(tmp_path / TRACE_JSONL)
     snap = [e for e in events if e["type"] == "score_snapshot"][-1]["payload"]
     evidence = snap["evidence"]
     for field, value in snap.items():

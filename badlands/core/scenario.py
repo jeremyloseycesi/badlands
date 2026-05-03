@@ -86,12 +86,7 @@ def load_scenario(path: Path | str = DEFAULT_SCENARIO_PATH) -> Scenario:
 
 
 def validate_scenario(scenario: Scenario) -> None:
-    if not scenario.hosts:
-        raise ValueError("scenario must define at least one host")
-    if not scenario.users:
-        raise ValueError("scenario must define at least one user")
-    if not scenario.green_task_schedule:
-        raise ValueError("scenario mission.green_task_schedule must not be empty")
+    _validate_basic_requirements(scenario)
     _require_unique("host_id", scenario.hosts, "hosts")
     _require_unique("user_id", scenario.users, "users")
     _require_unique("service_id", scenario.services, "services")
@@ -100,22 +95,57 @@ def validate_scenario(scenario: Scenario) -> None:
     user_ids = scenario.user_ids
     service_ids = scenario.service_ids
     hosts_by_id = {str(host["host_id"]): host for host in scenario.hosts}
-    for user in scenario.users:
+    
+    _validate_users(scenario.users, host_ids)
+    _validate_services(scenario.services, host_ids, service_ids)
+    _validate_mission(scenario.mission, host_ids, service_ids)
+    _validate_workflow_tasks(scenario.workflow_tasks, scenario.users, service_ids, scenario.hosts)
+    _validate_benign_noise(scenario.benign_noise, host_ids, user_ids, service_ids)
+    _validate_sensor_model(scenario.sensor_model)
+    _validate_attacker(scenario.attacker, host_ids, user_ids, service_ids, hosts_by_id)
+    _validate_provenance(scenario.provenance)
+
+
+def _validate_basic_requirements(scenario: Scenario) -> None:
+    if not scenario.hosts:
+        raise ValueError("scenario must define at least one host")
+    if not scenario.users:
+        raise ValueError("scenario must define at least one user")
+    if not scenario.green_task_schedule:
+        raise ValueError("scenario mission.green_task_schedule must not be empty")
+
+
+def _validate_users(users: list[dict[str, Any]], host_ids: set[str]) -> None:
+    for user in users:
         if user["primary_host"] not in host_ids:
             raise ValueError(f"user {user['user_id']} references unknown primary_host {user['primary_host']}")
-    for service in scenario.services:
+
+
+def _validate_services(services: list[dict[str, Any]], host_ids: set[str], service_ids: set[str]) -> None:
+    for service in services:
         if service["host_id"] not in host_ids:
             raise ValueError(f"service {service['service_id']} references unknown host_id {service['host_id']}")
         for dependency in service.get("depends_on", []):
             if dependency not in service_ids:
                 raise ValueError(f"service {service['service_id']} depends_on unknown service {dependency}")
-    for task, dependencies in scenario.mission.get("dependencies", {}).items():
-        if not isinstance(dependencies, list):
+
+
+def _validate_mission(mission: dict[str, Any], host_ids: set[str], service_ids: set[str]) -> None:
+    _validate_mission_dependencies(mission.get("dependencies", {}), host_ids, service_ids)
+    _validate_service_profiles(mission.get("service_profiles", {}), service_ids)
+
+
+def _validate_mission_dependencies(dependencies: dict[str, Any], host_ids: set[str], service_ids: set[str]) -> None:
+    for task, deps in dependencies.items():
+        if not isinstance(deps, list):
             raise ValueError(f"mission dependency {task} must be a list")
-        for dependency in dependencies:
+        for dependency in deps:
             if dependency not in host_ids and dependency not in service_ids:
                 raise ValueError(f"mission dependency {task} references unknown host/service {dependency}")
-    for service_id, profile in scenario.mission.get("service_profiles", {}).items():
+
+
+def _validate_service_profiles(service_profiles: dict[str, Any], service_ids: set[str]) -> None:
+    for service_id, profile in service_profiles.items():
         if service_id not in service_ids:
             raise ValueError(f"mission service profile references unknown service {service_id}")
         for key in ("base_latency", "degraded_latency"):
@@ -123,42 +153,60 @@ def validate_scenario(scenario: Scenario) -> None:
                 raise ValueError(f"mission service profile {service_id}.{key} must be non-negative")
         if profile.get("degraded_mode", "fail") not in {"fail", "latency"}:
             raise ValueError(f"mission service profile {service_id}.degraded_mode must be fail or latency")
-    workflow_tasks = scenario.workflow_tasks
-    if workflow_tasks:
-        task_ids: set[str] = set()
-        roles = {str(user.get("role", "mission_analyst")) for user in scenario.users}
-        if len(roles) < 2:
-            raise ValueError("mission workflow requires at least two user roles")
-        task_types = {str(task.get("task_type", "")) for task in workflow_tasks}
-        if len(task_types) < 3:
-            raise ValueError("mission workflow requires at least three task types")
-        for task in workflow_tasks:
-            task_id = str(task.get("task_id", ""))
-            if not task_id or task_id in task_ids:
-                raise ValueError("mission workflow tasks must have unique task_id values")
-            task_ids.add(task_id)
-            if not task.get("workflow_id"):
-                raise ValueError(f"mission workflow task {task_id} missing workflow_id")
-            if task.get("required_role") not in roles:
-                raise ValueError(f"mission workflow task {task_id} references unknown role")
-            if int(task.get("deadline_at", -1)) < int(task.get("scheduled_at", 0)):
-                raise ValueError(f"mission workflow task {task_id} deadline must be at or after scheduled_at")
-            if int(task.get("priority", 0)) < 1:
-                raise ValueError(f"mission workflow task {task_id} priority must be positive")
-            for service in task.get("required_services", []):
-                if service not in service_ids:
-                    raise ValueError(f"mission workflow task {task_id} references unknown service")
-            for file_name in task.get("required_files", []):
-                if not any(file_name in dict(host.get("files", {})) for host in scenario.hosts):
-                    raise ValueError(f"mission workflow task {task_id} references unknown file")
-    for item in scenario.benign_noise.get("events", []):
+
+
+def _validate_workflow_tasks(workflow_tasks: list[dict[str, Any]], users: list[dict[str, Any]], 
+                             service_ids: set[str], hosts: list[dict[str, Any]]) -> None:
+    if not workflow_tasks:
+        return
+    
+    task_ids: set[str] = set()
+    roles = {str(user.get("role", "mission_analyst")) for user in users}
+    if len(roles) < 2:
+        raise ValueError("mission workflow requires at least two user roles")
+    task_types = {str(task.get("task_type", "")) for task in workflow_tasks}
+    if len(task_types) < 3:
+        raise ValueError("mission workflow requires at least three task types")
+    
+    for task in workflow_tasks:
+        _validate_single_workflow_task(task, task_ids, roles, service_ids, hosts)
+
+
+def _validate_single_workflow_task(task: dict[str, Any], task_ids: set[str], roles: set[str], 
+                                   service_ids: set[str], hosts: list[dict[str, Any]]) -> None:
+    task_id = str(task.get("task_id", ""))
+    if not task_id or task_id in task_ids:
+        raise ValueError("mission workflow tasks must have unique task_id values")
+    task_ids.add(task_id)
+    if not task.get("workflow_id"):
+        raise ValueError(f"mission workflow task {task_id} missing workflow_id")
+    if task.get("required_role") not in roles:
+        raise ValueError(f"mission workflow task {task_id} references unknown role")
+    if int(task.get("deadline_at", -1)) < int(task.get("scheduled_at", 0)):
+        raise ValueError(f"mission workflow task {task_id} deadline must be at or after scheduled_at")
+    if int(task.get("priority", 0)) < 1:
+        raise ValueError(f"mission workflow task {task_id} priority must be positive")
+    for service in task.get("required_services", []):
+        if service not in service_ids:
+            raise ValueError(f"mission workflow task {task_id} references unknown service")
+    for file_name in task.get("required_files", []):
+        if not any(file_name in dict(host.get("files", {})) for host in hosts):
+            raise ValueError(f"mission workflow task {task_id} references unknown file")
+
+
+def _validate_benign_noise(benign_noise: dict[str, Any], host_ids: set[str], 
+                           user_ids: set[str], service_ids: set[str]) -> None:
+    for item in benign_noise.get("events", []):
         if item.get("host") and item["host"] not in host_ids:
             raise ValueError(f"benign noise event references unknown host {item['host']}")
         if item.get("user") and item["user"] not in user_ids:
             raise ValueError(f"benign noise event references unknown user {item['user']}")
         if item.get("service") and item["service"] not in service_ids:
             raise ValueError(f"benign noise event references unknown service {item['service']}")
-    for category, profile in scenario.sensor_model.get("categories", {}).items():
+
+
+def _validate_sensor_model(sensor_model: dict[str, Any]) -> None:
+    for category, profile in sensor_model.get("categories", {}).items():
         if not isinstance(profile, dict):
             raise ValueError(f"sensor model category {category} must be an object")
         for key in ("coverage", "drop_rate"):
@@ -167,7 +215,9 @@ def validate_scenario(scenario: Scenario) -> None:
         if "delay" in profile and int(profile["delay"]) < 0:
             raise ValueError(f"sensor model {category}.delay must be non-negative")
 
-    attacker = scenario.attacker
+
+def _validate_attacker(attacker: dict[str, Any], host_ids: set[str], user_ids: set[str], 
+                      service_ids: set[str], hosts_by_id: dict[str, dict[str, Any]]) -> None:
     if attacker["initial_host"] not in host_ids:
         raise ValueError("attacker.initial_host must reference a scenario host")
     for user_id in attacker.get("initial_credentials", []):
@@ -180,7 +230,13 @@ def validate_scenario(scenario: Scenario) -> None:
         raise ValueError("attacker.credential_target_user must reference a scenario user")
     if attacker.get("lateral_target_host") not in host_ids:
         raise ValueError("attacker.lateral_target_host must reference a scenario host")
-    protected_assets = attacker.get("protected_assets", [])
+    
+    asset_ids = _validate_protected_assets(attacker.get("protected_assets", []), host_ids, service_ids, hosts_by_id)
+    _validate_objectives(attacker.get("objectives", []), asset_ids, service_ids)
+
+
+def _validate_protected_assets(protected_assets: list[dict[str, Any]], host_ids: set[str], 
+                               service_ids: set[str], hosts_by_id: dict[str, dict[str, Any]]) -> set[str]:
     if not isinstance(protected_assets, list) or not protected_assets:
         raise ValueError("attacker.protected_assets must define at least one protected asset")
     asset_ids: set[str] = set()
@@ -198,7 +254,10 @@ def validate_scenario(scenario: Scenario) -> None:
         host = hosts_by_id[str(asset["host_id"])]
         if str(asset["file"]) not in dict(host.get("files", {})):
             raise ValueError(f"attacker protected asset {asset_id} references unknown host file")
-    objectives = attacker.get("objectives", [])
+    return asset_ids
+
+
+def _validate_objectives(objectives: list[dict[str, Any]], asset_ids: set[str], service_ids: set[str]) -> None:
     if not isinstance(objectives, list) or not objectives:
         raise ValueError("attacker.objectives must define at least one objective")
     for objective in objectives:
@@ -210,9 +269,11 @@ def validate_scenario(scenario: Scenario) -> None:
         if objective_type == "disruption" and objective.get("service_id") not in service_ids:
             raise ValueError(f"attacker objective {objective.get('objective_id')} references unknown service")
 
-    if not scenario.provenance:
+
+def _validate_provenance(provenance: list[dict[str, Any]]) -> None:
+    if not provenance:
         raise ValueError("scenario must include provenance entries")
-    for entry in scenario.provenance:
+    for entry in provenance:
         for key in ("field", "taxonomy", "source", "validation_plan"):
             if not entry.get(key):
                 raise ValueError(f"scenario provenance entry missing {key}")

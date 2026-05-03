@@ -64,11 +64,7 @@ def build_live_state(run_dir: Path) -> dict[str, Any]:
     report = _load_json(run_dir / "campaign-report.json") or {}
     tokens, invalid, repairs, actions, latest_trace, current_episode, mission_clock = _parse_traces(run_dir)
     in_flight = _in_flight_actions(run_dir)
-    for action in in_flight:
-        role = action.get("role")
-        if role in tokens:
-            tokens[role] += int(action.get("prompt_tokens") or 0) + int(action.get("completion_tokens") or 0)
-    tokens["total"] = sum(tokens[role] for role in ROLE_ORDER)
+    _update_tokens_with_inflight(tokens, in_flight)
     started = _started_at(run_dir)
     elapsed = max(0.0, time.time() - started)
     now = time.time()
@@ -78,10 +74,7 @@ def build_live_state(run_dir: Path) -> dict[str, Any]:
             "episode": max(int(base.get("episode") or 0), current_episode),
             "elapsed_seconds": round(elapsed, 3),
             "tokens": tokens,
-            "token_rate": {
-                "tokens_per_second": round(tokens["total"] / elapsed, 6) if elapsed else 0.0,
-                "tokens_per_minute": round(tokens["total"] / (elapsed / 60), 6) if elapsed else 0.0,
-            },
+            "token_rate": _calculate_token_rate(tokens["total"], elapsed),
             "invalid_decisions": invalid,
             "repair_pressure": repairs,
             "live_partial": True,
@@ -97,6 +90,28 @@ def build_live_state(run_dir: Path) -> dict[str, Any]:
     paths["operator_live_state"] = str(run_dir / "operator-live-state.json")
     base["paths"] = paths
     return base
+
+
+def _update_tokens_with_inflight(tokens: dict[str, int], in_flight: list[dict[str, Any]]) -> None:
+    """Update token counts with in-flight action tokens."""
+    for action in in_flight:
+        role = action.get("role")
+        if role in tokens:
+            tokens[role] += int(action.get("prompt_tokens") or 0) + int(action.get("completion_tokens") or 0)
+    tokens["total"] = sum(tokens[role] for role in ROLE_ORDER)
+
+
+def _calculate_token_rate(total_tokens: int, elapsed: float) -> dict[str, float]:
+    """Calculate token rate metrics."""
+    if elapsed:
+        return {
+            "tokens_per_second": round(total_tokens / elapsed, 6),
+            "tokens_per_minute": round(total_tokens / (elapsed / 60), 6),
+        }
+    return {
+        "tokens_per_second": 0.0,
+        "tokens_per_minute": 0.0,
+    }
 
 
 def _load_json(path: Path) -> dict[str, Any] | None:
