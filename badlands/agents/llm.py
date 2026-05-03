@@ -27,7 +27,7 @@ DECISION_KEYS = (
     "risk",
 )
 DECISION_KEY_TEXT = ", ".join(DECISION_KEYS)
-EVENT_ID_RE = re.compile(r"evt_[0-9]{6}")
+EVENT_ID_RE = re.compile(r"evt_\d{6}")
 
 
 class InvalidLLMDecision(ValueError):
@@ -176,7 +176,44 @@ class OpenAICompatClient:
         json_schema: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         last_error: Exception | None = None
-        telemetry: dict[str, Any] = {
+        telemetry = self._init_telemetry(messages, model)
+        started = time.perf_counter()
+        repair_messages: list[dict[str, str]] | None = None
+        
+        for attempt, max_tokens in enumerate((384, 512)):
+            telemetry["attempt_count"] = attempt + 1
+            try:
+                raw = self._complete(repair_messages or messages, model=model, max_tokens=max_tokens, json_schema=json_schema)
+            except InvalidLLMDecision as exc:
+                self._handle_invalid_decision_error(exc, telemetry, started)
+                raise exc
+            
+            self._record_raw_output(telemetry, attempt, max_tokens, raw)
+            telemetry["completion_tokens"] += self._get_completion_tokens(raw)
+            
+            try:
+                parsed = self._parse_json(raw)
+                if validator is not None:
+                    validator(parsed)
+                telemetry["wall_latency_s"] = round(time.perf_counter() - started, 6)
+                self.last_completion_telemetry = telemetry
+                return parsed
+            except json.JSONDecodeError as exc:
+                last_error = exc
+                self._handle_json_decode_error(exc, telemetry, attempt, raw)
+                if attempt == 0:
+                    repair_messages = self._create_repair_messages(raw)
+            except InvalidLLMDecision as exc:
+                self._handle_validation_error(exc, telemetry, attempt, started)
+                raise exc
+            except ValueError as exc:
+                self._handle_value_error(exc, telemetry, attempt, started)
+                raise
+        
+        return self._handle_final_failure(last_error, telemetry, started)
+
+    def _init_telemetry(self, messages: list[dict[str, str]], model: str | None) -> dict[str, Any]:
+        return {
             "endpoint": self.base_url,
             "model": model or self.model,
             "attempt_count": 0,
@@ -193,82 +230,75 @@ class OpenAICompatClient:
             "final_invalid_count": 0,
             "parse_failures": 0,
         }
-        started = time.perf_counter()
-        repair_messages: list[dict[str, str]] | None = None
-        for attempt, max_tokens in enumerate((384, 512)):
-            telemetry["attempt_count"] = attempt + 1
-            try:
-                raw = self._complete(repair_messages or messages, model=model, max_tokens=max_tokens, json_schema=json_schema)
-            except InvalidLLMDecision as exc:
-                telemetry["validation_error"] = exc.reason
-                telemetry["invalid_decision_reason"] = exc.reason
-                telemetry["initial_invalid_count"] += 1
-                telemetry["final_invalid_count"] += 1
-                telemetry["wall_latency_s"] = round(time.perf_counter() - started, 6)
-                exc.telemetry = telemetry
-                self.last_completion_telemetry = telemetry
-                raise exc
-            telemetry["raw_outputs"].append(
-                {
-                    "attempt": attempt + 1,
-                    "max_tokens": max_tokens,
-                    "content": raw,
-                }
-            )
-            completion_tokens = getattr(self, "_last_completion_tokens", None)
-            telemetry["completion_tokens"] += int(completion_tokens or _estimate_tokens(raw))
-            try:
-                parsed = self._parse_json(raw)
-                if validator is not None:
-                    validator(parsed)
-                telemetry["wall_latency_s"] = round(time.perf_counter() - started, 6)
-                self.last_completion_telemetry = telemetry
-                return parsed
-            except json.JSONDecodeError as exc:
-                last_error = exc
-                telemetry["validation_error"] = str(exc)
-                telemetry["invalid_decision_reason"] = str(exc)
-                telemetry["parse_failures"] += 1
-                if attempt == 0:
-                    telemetry["initial_invalid_count"] += 1
-                    telemetry["repair_count"] += 1
-                    telemetry["repairs_attempted"] += 1
-                    repair_messages = [
-                        {"role": "system", "content": REPAIR_PROMPT},
-                        {"role": "user", "content": f"Repair this response:\n{raw}"},
-                    ]
-                else:
-                    telemetry["repair_invalid_count"] += 1
-                    telemetry["final_invalid_count"] += 1
-            except InvalidLLMDecision as exc:
-                telemetry["validation_error"] = exc.reason
-                telemetry["invalid_decision_reason"] = exc.reason
-                if attempt == 0:
-                    telemetry["initial_invalid_count"] += 1
-                else:
-                    telemetry["repair_invalid_count"] += 1
-                telemetry["final_invalid_count"] += 1
-                telemetry["wall_latency_s"] = round(time.perf_counter() - started, 6)
-                exc.telemetry = telemetry
-                self.last_completion_telemetry = telemetry
-                raise exc
-            except ValueError as exc:
-                last_error = exc
-                telemetry["validation_error"] = str(exc)
-                telemetry["invalid_decision_reason"] = str(exc)
-                if attempt == 0:
-                    telemetry["initial_invalid_count"] += 1
-                else:
-                    telemetry["repair_invalid_count"] += 1
-                telemetry["final_invalid_count"] += 1
-                telemetry["wall_latency_s"] = round(time.perf_counter() - started, 6)
-                self.last_completion_telemetry = telemetry
-                raise InvalidLLMDecision(
-                    "unknown",
-                    {"raw_outputs": telemetry["raw_outputs"]},
-                    str(exc),
-                    telemetry,
-                ) from exc
+
+    def _handle_invalid_decision_error(self, exc: InvalidLLMDecision, telemetry: dict[str, Any], started: float) -> None:
+        telemetry["validation_error"] = exc.reason
+        telemetry["invalid_decision_reason"] = exc.reason
+        telemetry["initial_invalid_count"] += 1
+        telemetry["final_invalid_count"] += 1
+        telemetry["wall_latency_s"] = round(time.perf_counter() - started, 6)
+        exc.telemetry = telemetry
+        self.last_completion_telemetry = telemetry
+
+    def _record_raw_output(self, telemetry: dict[str, Any], attempt: int, max_tokens: int, raw: str) -> None:
+        telemetry["raw_outputs"].append({
+            "attempt": attempt + 1,
+            "max_tokens": max_tokens,
+            "content": raw,
+        })
+
+    def _get_completion_tokens(self, raw: str) -> int:
+        completion_tokens = getattr(self, "_last_completion_tokens", None)
+        return int(completion_tokens or _estimate_tokens(raw))
+
+    def _handle_json_decode_error(self, exc: json.JSONDecodeError, telemetry: dict[str, Any], attempt: int, raw: str) -> None:
+        telemetry["validation_error"] = str(exc)
+        telemetry["invalid_decision_reason"] = str(exc)
+        telemetry["parse_failures"] += 1
+        if attempt == 0:
+            telemetry["initial_invalid_count"] += 1
+            telemetry["repair_count"] += 1
+            telemetry["repairs_attempted"] += 1
+        else:
+            telemetry["repair_invalid_count"] += 1
+            telemetry["final_invalid_count"] += 1
+
+    def _create_repair_messages(self, raw: str) -> list[dict[str, str]]:
+        return [
+            {"role": "system", "content": REPAIR_PROMPT},
+            {"role": "user", "content": f"Repair this response:\n{raw}"},
+        ]
+
+    def _handle_validation_error(self, exc: InvalidLLMDecision, telemetry: dict[str, Any], attempt: int, started: float) -> None:
+        telemetry["validation_error"] = exc.reason
+        telemetry["invalid_decision_reason"] = exc.reason
+        if attempt == 0:
+            telemetry["initial_invalid_count"] += 1
+        else:
+            telemetry["repair_invalid_count"] += 1
+        telemetry["final_invalid_count"] += 1
+        telemetry["wall_latency_s"] = round(time.perf_counter() - started, 6)
+        exc.telemetry = telemetry
+        self.last_completion_telemetry = telemetry
+
+    def _handle_value_error(self, exc: ValueError, telemetry: dict[str, Any], attempt: int, started: float) -> None:
+        telemetry["validation_error"] = str(exc)
+        telemetry["invalid_decision_reason"] = str(exc)
+        if attempt == 0:
+            telemetry["initial_invalid_count"] += 1
+        else:
+            telemetry["repair_invalid_count"] += 1
+        telemetry["final_invalid_count"] += 1
+        telemetry["wall_latency_s"] = round(time.perf_counter() - started, 6)
+        self.last_completion_telemetry = telemetry
+        raise InvalidLLMDecision(
+            "unknown",
+            {"raw_outputs": telemetry["raw_outputs"]},
+            str(exc),
+            telemetry,
+        ) from exc
+
+    def _handle_final_failure(self, last_error: Exception | None, telemetry: dict[str, Any], started: float) -> dict[str, Any]:
         if isinstance(last_error, InvalidLLMDecision):
             telemetry["wall_latency_s"] = round(time.perf_counter() - started, 6)
             self.last_completion_telemetry = telemetry
@@ -351,7 +381,7 @@ class OpenAICompatClient:
     def _parse_json(content: str) -> dict[str, Any]:
         content = content.strip()
         if content.startswith("```"):
-            content = re.sub(r"^```(?:json)?|```$", "", content, flags=re.MULTILINE).strip()
+            content = re.sub(r"(?:^```(?:json)?|```$)", "", content, flags=re.MULTILINE).strip()
         try:
             obj = json.loads(content)
         except json.JSONDecodeError:
@@ -408,79 +438,96 @@ class CachedLLMActor:
         path = self.cache_dir / f"{self.role}_{key}.json"
         cache_hit = self.cache_enabled and path.exists()
         started = time.perf_counter()
+        
         if cache_hit:
-            raw = json.loads(path.read_text())
-            telemetry = {
-                "role": self.role,
-                "endpoint": _client_endpoint(self.client),
-                "model": self.model,
-                "cache_key": key,
-                "cache_path": str(path),
-                "cache_hit": True,
-                "prompt_token_estimate": _estimate_tokens(prompt),
-                "completion_tokens": _estimate_tokens(json.dumps(raw, sort_keys=True)),
-                "wall_latency_s": round(time.perf_counter() - started, 6),
-                "attempt_count": 0,
-                "repair_count": 0,
-                "validation_error": None,
-                "invalid_decision_reason": None,
-                "sdk_run_id": None,
-                "sdk_session_id": None,
-                "initial_invalid_count": 0,
-                "repairs_attempted": 0,
-                "repair_invalid_count": 0,
-                "final_invalid_count": 0,
-                "parse_failures": 0,
-            }
+            raw, telemetry = self._load_from_cache(path, key, prompt, started)
         else:
-            try:
-                messages = [
-                    {"role": "system", "content": self._system_prompt()},
-                    {"role": "user", "content": prompt},
-                ]
-                kwargs: dict[str, Any] = {
-                    "model": self.model if self.model != "cached" else None,
-                    "validator": lambda candidate: self._validate_decision(candidate, allowed_evidence_ids),
-                }
-                if isinstance(self.client, OpenAICompatClient):
-                    kwargs["json_schema"] = _decision_json_schema(self.actions, allowed_evidence_ids)
-                raw = self.client.complete_json(messages, **kwargs)
-            except InvalidLLMDecision as exc:
-                client_telemetry = getattr(self.client, "last_completion_telemetry", {}) or exc.telemetry
-                telemetry = _actor_telemetry(
-                    self,
-                    key,
-                    path,
-                    prompt,
-                    cache_hit,
-                    started,
-                    client_telemetry,
-                )
-                raw = exc.raw if exc.raw else {"raw_outputs": telemetry.get("raw_outputs", [])}
-                if telemetry.get("raw_outputs") and isinstance(raw, dict):
-                    raw = {**raw, "raw_outputs": telemetry["raw_outputs"]}
-                raise InvalidLLMDecision(self.role, raw, exc.reason, telemetry) from exc
-            except Exception as exc:
-                telemetry = _actor_telemetry(
-                    self,
-                    key,
-                    path,
-                    prompt,
-                    cache_hit,
-                    started,
-                    getattr(self.client, "last_completion_telemetry", {}),
-                    validation_error=str(exc),
-                )
-                raise InvalidLLMDecision(self.role, {}, str(exc), telemetry) from exc
+            raw, telemetry = self._fetch_decision(observation, allowed_evidence_ids, key, path, prompt, cache_hit, started)
+        
+        self._validate_and_cache_decision(raw, allowed_evidence_ids, telemetry, path, cache_hit)
+        
+        decision = LLMDecision.from_raw(raw)
+        decision.inference_telemetry = telemetry
+        self.last_decision_telemetry = telemetry
+        return decision
+
+    def _load_from_cache(self, path: Path, key: str, prompt: str, started: float) -> tuple[dict[str, Any], dict[str, Any]]:
+        raw = json.loads(path.read_text())
+        telemetry = {
+            "role": self.role,
+            "endpoint": _client_endpoint(self.client),
+            "model": self.model,
+            "cache_key": key,
+            "cache_path": str(path),
+            "cache_hit": True,
+            "prompt_token_estimate": _estimate_tokens(prompt),
+            "completion_tokens": _estimate_tokens(json.dumps(raw, sort_keys=True)),
+            "wall_latency_s": round(time.perf_counter() - started, 6),
+            "attempt_count": 0,
+            "repair_count": 0,
+            "validation_error": None,
+            "invalid_decision_reason": None,
+            "sdk_run_id": None,
+            "sdk_session_id": None,
+            "initial_invalid_count": 0,
+            "repairs_attempted": 0,
+            "repair_invalid_count": 0,
+            "final_invalid_count": 0,
+            "parse_failures": 0,
+        }
+        return raw, telemetry
+
+    def _fetch_decision(
+        self,
+        observation: dict[str, Any],
+        allowed_evidence_ids: set[str],
+        key: str,
+        path: Path,
+        prompt: str,
+        cache_hit: bool,
+        started: float,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        try:
+            messages = [
+                {"role": "system", "content": self._system_prompt()},
+                {"role": "user", "content": prompt},
+            ]
+            kwargs: dict[str, Any] = {
+                "model": self.model if self.model != "cached" else None,
+                "validator": lambda candidate: self._validate_decision(candidate, allowed_evidence_ids),
+            }
+            if isinstance(self.client, OpenAICompatClient):
+                kwargs["json_schema"] = _decision_json_schema(self.actions, allowed_evidence_ids)
+            raw = self.client.complete_json(messages, **kwargs)
+        except InvalidLLMDecision as exc:
+            client_telemetry = getattr(self.client, "last_completion_telemetry", {}) or exc.telemetry
+            telemetry = _actor_telemetry(self, key, path, prompt, cache_hit, started, client_telemetry)
+            raw = exc.raw if exc.raw else {"raw_outputs": telemetry.get("raw_outputs", [])}
+            if telemetry.get("raw_outputs") and isinstance(raw, dict):
+                raw = {**raw, "raw_outputs": telemetry["raw_outputs"]}
+            raise InvalidLLMDecision(self.role, raw, exc.reason, telemetry) from exc
+        except Exception as exc:
             telemetry = _actor_telemetry(
-                self,
-                key,
-                path,
-                prompt,
-                cache_hit,
-                started,
+                self, key, path, prompt, cache_hit, started,
                 getattr(self.client, "last_completion_telemetry", {}),
+                validation_error=str(exc),
             )
+            raise InvalidLLMDecision(self.role, {}, str(exc), telemetry) from exc
+        
+        telemetry = _actor_telemetry(
+            self, key, path, prompt, cache_hit, started,
+            getattr(self.client, "last_completion_telemetry", {}),
+        )
+        return raw, telemetry
+
+    def _validate_and_cache_decision(
+        self,
+        raw: dict[str, Any],
+        allowed_evidence_ids: set[str],
+        telemetry: dict[str, Any],
+        path: Path,
+        cache_hit: bool,
+    ) -> None:
         try:
             self._validate_decision(raw, allowed_evidence_ids)
         except InvalidLLMDecision as exc:
@@ -491,10 +538,6 @@ class CachedLLMActor:
             raise
         if self.cache_enabled and not cache_hit:
             path.write_text(json.dumps(raw, sort_keys=True, indent=2))
-        decision = LLMDecision.from_raw(raw)
-        decision.inference_telemetry = telemetry
-        self.last_decision_telemetry = telemetry
-        return decision
 
     def _validate_decision(self, raw: dict[str, Any], allowed_evidence_ids: set[str] | None = None) -> None:
         missing = [key for key in DECISION_KEYS if key not in raw]
@@ -601,32 +644,3 @@ def _actor_telemetry(
         "cache_hit": cache_hit,
         "prompt_token_estimate": prompt_token_estimate,
         "completion_tokens": int(client_telemetry.get("completion_tokens") or 0),
-        "wall_latency_s": round(time.perf_counter() - started, 6),
-        "attempt_count": int(client_telemetry.get("attempt_count") or 0),
-        "repair_count": int(client_telemetry.get("repair_count") or 0),
-        "validation_error": validation_error or client_telemetry.get("validation_error"),
-        "invalid_decision_reason": validation_error or client_telemetry.get("invalid_decision_reason"),
-        "sdk_mode": client_telemetry.get("sdk_mode"),
-        "sdk_run_id": client_telemetry.get("sdk_run_id"),
-        "sdk_session_id": client_telemetry.get("sdk_session_id"),
-        "sdk_session_db": client_telemetry.get("sdk_session_db"),
-        "sdk_trace_group_id": client_telemetry.get("sdk_trace_group_id"),
-        "fallback_session_id": client_telemetry.get("fallback_session_id"),
-        "fallback_decision_id": client_telemetry.get("fallback_decision_id"),
-        "raw_outputs": client_telemetry.get("raw_outputs", []),
-        "initial_invalid_count": int(client_telemetry.get("initial_invalid_count") or 0),
-        "repairs_attempted": int(client_telemetry.get("repairs_attempted") or 0),
-        "repair_invalid_count": int(client_telemetry.get("repair_invalid_count") or 0),
-        "final_invalid_count": int(client_telemetry.get("final_invalid_count") or 0),
-        "parse_failures": int(client_telemetry.get("parse_failures") or 0),
-        "sdk_session_strategy": client_telemetry.get("sdk_session_strategy"),
-        "sdk_session_context_before": client_telemetry.get("sdk_session_context_before"),
-        "sdk_session_context_for_model": client_telemetry.get("sdk_session_context_for_model"),
-        "sdk_session_context_after": client_telemetry.get("sdk_session_context_after"),
-        "sdk_session_compaction": client_telemetry.get("sdk_session_compaction"),
-    }
-    return telemetry
-
-
-def _client_endpoint(client: Any) -> str:
-    return str(getattr(client, "base_url", "test-client"))

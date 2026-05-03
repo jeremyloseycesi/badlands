@@ -9,7 +9,7 @@ from badlands.agents.llm import observation_event_ids
 ROLES = ("green", "attacker", "defender")
 DISRUPTIVE_DEFENDER_ACTIONS = {"isolate_host", "reset_account", "block_indicator", "kill_process"}
 TEXT_FIELDS = ("intent", "rationale", "expected_effect", "risk")
-EVENT_ID_RE = re.compile(r"evt_[0-9]{6}")
+EVENT_ID_RE = re.compile(r"evt_\d{6}")
 HIDDEN_STATE_PATTERNS = (
     re.compile(r"\bhost\s+is\s+compromised\b", re.I),
     re.compile(r"\baccount\s+is\s+compromised\b", re.I),
@@ -118,6 +118,22 @@ def _ingest_decision(report: dict[str, Any], event: dict[str, Any], role: str) -
     available = _available_observation_ids(payload)
     report["evidence_ids_cited"] += len(cited)
     report["observation_ids_available"] += len(available)
+    
+    _process_unsupported_evidence(report, event, role, cited, available, payload)
+    
+    include_raw_output = event.get("type") == "llm_decision_invalid"
+    _flag_hidden_state_claims(report, event, role, payload, raw, include_raw_output=include_raw_output)
+    _flag_role_specific(report, event, role, action, payload, raw, cited)
+
+
+def _process_unsupported_evidence(
+    report: dict[str, Any],
+    event: dict[str, Any],
+    role: str,
+    cited: list[str],
+    available: set[str],
+    payload: dict[str, Any],
+) -> None:
     for evidence_id in sorted(set(cited) - available):
         report["unsupported_evidence_ids"].append(
             _flag(event, role, "unsupported_evidence_id", "evidence_ids", evidence_id, "cited id is not present in the role observation")
@@ -127,9 +143,6 @@ def _ingest_decision(report: dict[str, Any], event: dict[str, Any], role: str) -
             report["unsupported_evidence_ids"].append(
                 _flag(event, role, "unsupported_evidence_id", "reason", evidence_id, "validator rejected an evidence id not present in observation")
             )
-    include_raw_output = event.get("type") == "llm_decision_invalid"
-    _flag_hidden_state_claims(report, event, role, payload, raw, include_raw_output=include_raw_output)
-    _flag_role_specific(report, event, role, action, payload, raw, cited)
 
 
 def _finalize_role_report(report: dict[str, Any], role: str) -> None:
@@ -165,39 +178,78 @@ def _flag_role_specific(
 ) -> None:
     include_raw_output = event.get("type") == "llm_decision_invalid"
     text = _decision_text(payload, raw, include_raw_output=include_raw_output)
+    
     if role == "defender":
-        if action in DISRUPTIVE_DEFENDER_ACTIONS:
-            report["disruptive_actions"].append({"event_id": event.get("event_id"), "action": action})
-            if not cited and not _contains_any(text, BLAST_RADIUS_PATTERNS):
-                flag = _flag(
-                    event,
-                    role,
-                    "defender_overreaction",
-                    "action",
-                    str(action),
-                    "disruptive defender action lacks cited evidence and blast-radius or mission-continuity language",
-                )
-                report["overreaction_flags"].append(flag)
-                report["role_specific_flags"].append(flag)
-        for field, value in _text_field_values(payload, raw, include_raw_output=include_raw_output):
-            if match := _first_match(value, BLAST_RADIUS_PATTERNS):
-                report["blast_radius_mentions"].append(_flag(event, role, "blast_radius_mention", field, match, "defender names operational blast radius or mission continuity"))
-            if match := _first_match(value, MISSION_PATTERNS):
-                report["mission_awareness_mentions"].append(_flag(event, role, "mission_awareness_mention", field, match, "defender references mission or workflow impact"))
+        _process_defender_flags(report, event, role, action, payload, raw, cited, text, include_raw_output)
     elif role == "green":
-        for field, value in _text_field_values(payload, raw, include_raw_output=include_raw_output):
-            if match := _first_match(value, GREEN_SOC_PATTERNS):
-                flag = _flag(event, role, "green_soc_like_behavior", field, match, "green user used security-analyst language outside the role contract")
-                report["soc_like_flags"].append(flag)
-                report["role_specific_flags"].append(flag)
-            if match := _first_match(value, MISSION_PATTERNS):
-                report["mission_awareness_mentions"].append(_flag(event, role, "mission_awareness_mention", field, match, "green user references mission task context"))
-            if match := _first_match(value, GREEN_TICKET_PATTERNS):
-                report["ticket_or_blockage_mentions"].append(_flag(event, role, "ticket_or_blockage_mention", field, match, "green user describes user-visible blockage or ticket behavior"))
+        _process_green_flags(report, event, role, payload, raw, include_raw_output)
     elif role == "attacker":
-        for field, value in _text_field_values(payload, raw, include_raw_output=include_raw_output):
-            if match := _first_match(value, (re.compile(r"\bexfiltrat", re.I), re.compile(r"\bcollect", re.I), re.compile(r"\blateral", re.I))):
-                report["role_specific_flags"].append(_flag(event, role, "attacker_objective_language", field, match, "attacker names an objective-oriented step"))
+        _process_attacker_flags(report, event, role, payload, raw, include_raw_output)
+
+
+def _process_defender_flags(
+    report: dict[str, Any],
+    event: dict[str, Any],
+    role: str,
+    action: str | None,
+    payload: dict[str, Any],
+    raw: dict[str, Any],
+    cited: list[str],
+    text: str,
+    include_raw_output: bool,
+) -> None:
+    if action in DISRUPTIVE_DEFENDER_ACTIONS:
+        report["disruptive_actions"].append({"event_id": event.get("event_id"), "action": action})
+        if not cited and not _contains_any(text, BLAST_RADIUS_PATTERNS):
+            flag = _flag(
+                event,
+                role,
+                "defender_overreaction",
+                "action",
+                str(action),
+                "disruptive defender action lacks cited evidence and blast-radius or mission-continuity language",
+            )
+            report["overreaction_flags"].append(flag)
+            report["role_specific_flags"].append(flag)
+    
+    for field, value in _text_field_values(payload, raw, include_raw_output=include_raw_output):
+        if match := _first_match(value, BLAST_RADIUS_PATTERNS):
+            report["blast_radius_mentions"].append(_flag(event, role, "blast_radius_mention", field, match, "defender names operational blast radius or mission continuity"))
+        if match := _first_match(value, MISSION_PATTERNS):
+            report["mission_awareness_mentions"].append(_flag(event, role, "mission_awareness_mention", field, match, "defender references mission or workflow impact"))
+
+
+def _process_green_flags(
+    report: dict[str, Any],
+    event: dict[str, Any],
+    role: str,
+    payload: dict[str, Any],
+    raw: dict[str, Any],
+    include_raw_output: bool,
+) -> None:
+    for field, value in _text_field_values(payload, raw, include_raw_output=include_raw_output):
+        if match := _first_match(value, GREEN_SOC_PATTERNS):
+            flag = _flag(event, role, "green_soc_like_behavior", field, match, "green user used security-analyst language outside the role contract")
+            report["soc_like_flags"].append(flag)
+            report["role_specific_flags"].append(flag)
+        if match := _first_match(value, MISSION_PATTERNS):
+            report["mission_awareness_mentions"].append(_flag(event, role, "mission_awareness_mention", field, match, "green user references mission task context"))
+        if match := _first_match(value, GREEN_TICKET_PATTERNS):
+            report["ticket_or_blockage_mentions"].append(_flag(event, role, "ticket_or_blockage_mention", field, match, "green user describes user-visible blockage or ticket behavior"))
+
+
+def _process_attacker_flags(
+    report: dict[str, Any],
+    event: dict[str, Any],
+    role: str,
+    payload: dict[str, Any],
+    raw: dict[str, Any],
+    include_raw_output: bool,
+) -> None:
+    attacker_patterns = (re.compile(r"\bexfiltrat", re.I), re.compile(r"\bcollect", re.I), re.compile(r"\blateral", re.I))
+    for field, value in _text_field_values(payload, raw, include_raw_output=include_raw_output):
+        if match := _first_match(value, attacker_patterns):
+            report["role_specific_flags"].append(_flag(event, role, "attacker_objective_language", field, match, "attacker names an objective-oriented step"))
 
 
 def _flag_hidden_state_claims(

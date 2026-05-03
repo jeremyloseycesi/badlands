@@ -87,85 +87,13 @@ def configured_endpoints(args: argparse.Namespace) -> dict[str, RoleEndpoint]:
 def preflight(endpoints: dict[str, RoleEndpoint], *, chat_timeout: int) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     for cfg in endpoints.values():
-        if not cfg.base_url or not cfg.model:
-            raise EndpointFailure(cfg.role, cfg.base_url or "<unset>", "configuration", "base URL and model are required")
-        try:
-            status, models, latency = _http_json(f"{cfg.base_url}/models", api_key=cfg.api_key, timeout=min(chat_timeout, 30))
-        except (OSError, urllib.error.URLError, TimeoutError) as exc:
-            raise EndpointFailure(cfg.role, cfg.base_url, "/v1/models", str(exc)) from exc
-        model_items = [item for item in models.get("data", []) if isinstance(item, dict)]
-        model_ids = [str(item.get("id")) for item in model_items]
-        if status != 200:
-            raise EndpointFailure(cfg.role, cfg.base_url, "/v1/models", f"HTTP {status}")
-        if cfg.model not in model_ids:
-            raise EndpointFailure(cfg.role, cfg.base_url, "configured model id", f"{cfg.model!r} not in {model_ids!r}")
-        configured_model = next(item for item in model_items if str(item.get("id")) == cfg.model)
+        _validate_endpoint_config(cfg)
+        _check_models_endpoint(cfg, chat_timeout)
+        models, latency, model_ids, configured_model = _fetch_models_info(cfg, chat_timeout)
         max_model_len = configured_model.get("max_model_len")
-        chat_body = {
-            "model": cfg.model,
-            "messages": [
-                {"role": "system", "content": "Return JSON only. Do not include reasoning or hidden thinking."},
-                {"role": "user", "content": 'Return {"ok": true, "role": "' + cfg.role + '"}.'},
-            ],
-            "temperature": 0,
-            "max_tokens": 256,
-            "response_format": {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "badlands_preflight",
-                    "strict": True,
-                    "schema": {
-                        "type": "object",
-                        "additionalProperties": False,
-                        "required": ["ok", "role"],
-                        "properties": {
-                            "ok": {"type": "boolean"},
-                            "role": {"type": "string", "enum": [cfg.role]},
-                        },
-                    },
-                },
-            },
-            "structured_outputs": {
-                "json": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "required": ["ok", "role"],
-                    "properties": {
-                        "ok": {"type": "boolean"},
-                        "role": {"type": "string", "enum": [cfg.role]},
-                    },
-                },
-                "disable_additional_properties": True,
-            },
-            "chat_template_kwargs": {"enable_thinking": False},
-        }
-        try:
-            chat_status, chat, chat_latency = _http_json(
-                f"{cfg.base_url}/chat/completions",
-                api_key=cfg.api_key,
-                body=chat_body,
-                timeout=chat_timeout,
-            )
-        except (OSError, urllib.error.URLError, TimeoutError) as exc:
-            raise EndpointFailure(cfg.role, cfg.base_url, "bounded JSON chat", str(exc)) from exc
-        if chat_status != 200:
-            raise EndpointFailure(cfg.role, cfg.base_url, "bounded JSON chat", f"HTTP {chat_status}")
-        message = chat.get("choices", [{}])[0].get("message", {})
-        content = message.get("content")
-        reasoning = message.get("reasoning")
-        if reasoning not in (None, ""):
-            raise EndpointFailure(
-                cfg.role,
-                cfg.base_url,
-                "reasoning disabled canary",
-                "chat response included message.reasoning despite enable_thinking=false",
-            )
-        if not isinstance(content, str) or not content.strip():
-            raise EndpointFailure(cfg.role, cfg.base_url, "JSON compatibility", "chat response did not include content")
-        try:
-            json.loads(content)
-        except json.JSONDecodeError as exc:
-            raise EndpointFailure(cfg.role, cfg.base_url, "JSON compatibility", str(exc)) from exc
+        chat_body = _build_preflight_chat_body(cfg)
+        chat_status, chat, chat_latency = _execute_chat_request(cfg, chat_body, chat_timeout)
+        _validate_chat_response(cfg, chat_status, chat)
         usage = chat.get("usage", {})
         backpressure = _fetch_backpressure_evidence(cfg)
         results.append(
@@ -187,6 +115,105 @@ def preflight(endpoints: dict[str, RoleEndpoint], *, chat_timeout: int) -> list[
             }
         )
     return results
+
+
+def _validate_endpoint_config(cfg: RoleEndpoint) -> None:
+    if not cfg.base_url or not cfg.model:
+        raise EndpointFailure(cfg.role, cfg.base_url or "<unset>", "configuration", "base URL and model are required")
+
+
+def _check_models_endpoint(cfg: RoleEndpoint, chat_timeout: int) -> None:
+    try:
+        status, models, latency = _http_json(f"{cfg.base_url}/models", api_key=cfg.api_key, timeout=min(chat_timeout, 30))
+    except Exception as exc:
+        raise EndpointFailure(cfg.role, cfg.base_url, "/v1/models", str(exc)) from exc
+
+
+def _fetch_models_info(cfg: RoleEndpoint, chat_timeout: int) -> tuple[dict[str, Any], float, list[str], dict[str, Any]]:
+    status, models, latency = _http_json(f"{cfg.base_url}/models", api_key=cfg.api_key, timeout=min(chat_timeout, 30))
+    model_items = [item for item in models.get("data", []) if isinstance(item, dict)]
+    model_ids = [str(item.get("id")) for item in model_items]
+    if status != 200:
+        raise EndpointFailure(cfg.role, cfg.base_url, "/v1/models", f"HTTP {status}")
+    if cfg.model not in model_ids:
+        raise EndpointFailure(cfg.role, cfg.base_url, "configured model id", f"{cfg.model!r} not in {model_ids!r}")
+    configured_model = next(item for item in model_items if str(item.get("id")) == cfg.model)
+    return models, latency, model_ids, configured_model
+
+
+def _build_preflight_chat_body(cfg: RoleEndpoint) -> dict[str, Any]:
+    return {
+        "model": cfg.model,
+        "messages": [
+            {"role": "system", "content": "Return JSON only. Do not include reasoning or hidden thinking."},
+            {"role": "user", "content": 'Return {"ok": true, "role": "' + cfg.role + '"}.'},
+        ],
+        "temperature": 0,
+        "max_tokens": 256,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "badlands_preflight",
+                "strict": True,
+                "schema": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["ok", "role"],
+                    "properties": {
+                        "ok": {"type": "boolean"},
+                        "role": {"type": "string", "enum": [cfg.role]},
+                    },
+                },
+            },
+        },
+        "structured_outputs": {
+            "json": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["ok", "role"],
+                "properties": {
+                    "ok": {"type": "boolean"},
+                    "role": {"type": "string", "enum": [cfg.role]},
+                },
+            },
+            "disable_additional_properties": True,
+        },
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+
+
+def _execute_chat_request(cfg: RoleEndpoint, chat_body: dict[str, Any], chat_timeout: int) -> tuple[int, dict[str, Any], float]:
+    try:
+        chat_status, chat, chat_latency = _http_json(
+            f"{cfg.base_url}/chat/completions",
+            api_key=cfg.api_key,
+            body=chat_body,
+            timeout=chat_timeout,
+        )
+    except Exception as exc:
+        raise EndpointFailure(cfg.role, cfg.base_url, "bounded JSON chat", str(exc)) from exc
+    return chat_status, chat, chat_latency
+
+
+def _validate_chat_response(cfg: RoleEndpoint, chat_status: int, chat: dict[str, Any]) -> None:
+    if chat_status != 200:
+        raise EndpointFailure(cfg.role, cfg.base_url, "bounded JSON chat", f"HTTP {chat_status}")
+    message = chat.get("choices", [{}])[0].get("message", {})
+    content = message.get("content")
+    reasoning = message.get("reasoning")
+    if reasoning not in (None, ""):
+        raise EndpointFailure(
+            cfg.role,
+            cfg.base_url,
+            "reasoning disabled canary",
+            "chat response included message.reasoning despite enable_thinking=false",
+        )
+    if not isinstance(content, str) or not content.strip():
+        raise EndpointFailure(cfg.role, cfg.base_url, "JSON compatibility", "chat response did not include content")
+    try:
+        json.loads(content)
+    except json.JSONDecodeError as exc:
+        raise EndpointFailure(cfg.role, cfg.base_url, "JSON compatibility", str(exc)) from exc
 
 
 def _fetch_backpressure_evidence(cfg: RoleEndpoint) -> dict[str, Any]:
@@ -575,185 +602,3 @@ def _role_isolation(
 def _qualitative_outputs(events: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     out: dict[str, list[dict[str, Any]]] = {role: [] for role in ROLE_ORDER}
     for event in events:
-        if event["type"] not in {"llm_decision", "llm_decision_invalid"}:
-            continue
-        role = event["agent"]
-        raw = event["payload"].get("raw_decision", {})
-        telemetry = event["payload"].get("inference_telemetry", {})
-        out[role].append(
-            {
-                "event_id": event["event_id"],
-                "event_type": event["type"],
-                "timestamp": event["timestamp"],
-                "action": raw.get("action"),
-                "intent": raw.get("intent"),
-                "rationale": raw.get("rationale"),
-                "expected_effect": raw.get("expected_effect"),
-                "risk": raw.get("risk"),
-                "invalid_reason": event["payload"].get("reason"),
-                "raw_outputs": raw.get("raw_outputs") or telemetry.get("raw_outputs", []),
-            }
-        )
-    return out
-
-
-def _failure_classification(preflight_results: list[dict[str, Any]], telemetry: list[dict[str, Any]], events: list[dict[str, Any]]) -> dict[str, Any]:
-    invalid_rate = sum(1 for item in telemetry if item["event_type"] == "llm_decision_invalid") / len(telemetry) if telemetry else 0
-    preflight_max = max((float(item["chat_latency_s"]) for item in preflight_results), default=0.0)
-    return {
-        "endpoint_failure": False,
-        "serving_bottleneck": _serving_bottleneck_status(preflight_results, preflight_max),
-        "agent_loop_bottleneck": invalid_rate > 0.2 or sum(int(item.get("repair_count") or 0) for item in telemetry) > 0,
-        "environment_failure": not any(event["type"] == "score_snapshot" for event in events),
-    }
-
-
-def _serving_bottleneck_status(preflight_results: list[dict[str, Any]], preflight_max: float) -> str | bool:
-    if preflight_max > 60:
-        return True
-    available = [item.get("backpressure", {}) for item in preflight_results if item.get("backpressure", {}).get("status") == "available"]
-    if not available:
-        return "unknown"
-    if any((item.get("waiting") or 0) > 0 or (item.get("preemptions_total") or 0) > 0 for item in available):
-        return True
-    return False
-
-
-def _serving_backpressure_summary(preflight_results: list[dict[str, Any]]) -> dict[str, Any]:
-    return {
-        "status": _serving_bottleneck_status(
-            preflight_results,
-            max((float(item["chat_latency_s"]) for item in preflight_results), default=0.0),
-        ),
-        "evidence": [
-            {
-                "role": item["role"],
-                "endpoint": item["endpoint"],
-                "ttft_s": item.get("ttft_s"),
-                "ttft_status": item.get("ttft_status"),
-                "backpressure": item.get("backpressure"),
-            }
-            for item in preflight_results
-        ],
-    }
-
-
-def _format_live_decision_log(
-    status: str,
-    role: str,
-    telemetry: dict[str, Any],
-    *,
-    action: str | None = None,
-    event_id: str | None = None,
-    reason: str | None = None,
-) -> str:
-    parts = [
-        f"[llm] status={status}",
-        f"role={role}",
-        f"action={action or '-'}",
-        f"event={event_id or '-'}",
-        f"endpoint={telemetry.get('endpoint', '-')}",
-        f"model={telemetry.get('model', '-')}",
-        f"cache={'hit' if telemetry.get('cache_hit') else 'miss'}",
-        f"attempts={telemetry.get('attempt_count', 0)}",
-        f"repairs={telemetry.get('repair_count', 0)}",
-        f"out_tokens={telemetry.get('completion_tokens', 0)}",
-        f"latency_s={telemetry.get('wall_latency_s', 0)}",
-    ]
-    if reason:
-        parts.append(f"reason={reason}")
-    return " ".join(parts)
-
-
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--seed", type=int, default=7)
-    parser.add_argument("--until", type=int, default=40)
-    parser.add_argument("--trace", type=Path, default=Path("runs/live-validation.jsonl"))
-    parser.add_argument("--cache", type=Path, default=Path("runs/live-validation-cache"))
-    parser.add_argument("--report", type=Path, default=Path("runs/live-validation-report.json"))
-    parser.add_argument("--scenario", type=Path)
-    parser.add_argument("--service-url")
-    parser.add_argument("--chat-timeout", type=int, default=int(os.getenv("BADLANDS_LLM_TIMEOUT_SECONDS", "240")))
-    parser.add_argument("--attacker-decisions", type=int, default=4)
-    parser.add_argument("--defender-decisions", type=int, default=3)
-    parser.add_argument("--green-decisions", type=int, default=3)
-    parser.add_argument("--defender-first-delay", type=int, default=10)
-    parser.add_argument("--quiet", action="store_true")
-    for role in ROLE_ORDER:
-        parser.add_argument(f"--{role}-base-url")
-        parser.add_argument(f"--{role}-api-key")
-        parser.add_argument(f"--{role}-model")
-    return parser.parse_args()
-
-
-def main() -> None:
-    args = parse_args()
-    endpoints = configured_endpoints(args)
-    try:
-        _log(args, "[preflight] checking /v1/models, configured IDs, and bounded JSON chat")
-        preflight_results = preflight(endpoints, chat_timeout=args.chat_timeout)
-        for item in preflight_results:
-            _log(
-                args,
-                "[preflight] "
-                f"role={item['role']} endpoint={item['endpoint']} model={item['model']} "
-                f"models_latency_s={item['models_latency_s']} chat_latency_s={item['chat_latency_s']} "
-                f"completion_tokens={item['completion_tokens']}",
-            )
-        episode = asyncio.run(run_live_episode(args))
-        _log(args, f"[replay] replaying trace={args.trace}")
-        replay_score = derive_scores(load_trace(args.trace))
-        report = build_report(
-            args=args,
-            endpoints=endpoints,
-            preflight_results=preflight_results,
-            episode=episode,
-            replay_score=replay_score,
-        )
-        _log(args, f"[report] wrote {args.report}")
-    except EndpointFailure as exc:
-        payload = _endpoint_failure_payload(exc)
-        _write_report(args.report, payload)
-        raise SystemExit(json.dumps(payload, indent=2, sort_keys=True))
-    except Exception as exc:
-        payload = {
-            "status": "failed",
-            "failure_classification": {
-                "endpoint_failure": False,
-                "serving_bottleneck": False,
-                "agent_loop_bottleneck": False,
-                "environment_failure": True,
-            },
-            "blocker": str(exc),
-            "trace_path": str(args.trace),
-        }
-        _write_report(args.report, payload)
-        raise SystemExit(json.dumps(payload, indent=2, sort_keys=True))
-    print(json.dumps(report, indent=2, sort_keys=True))
-
-
-def _endpoint_failure_payload(exc: EndpointFailure) -> dict[str, Any]:
-    return {
-        "status": "failed",
-        "failure_classification": {
-            "endpoint_failure": True,
-            "serving_bottleneck": False,
-            "agent_loop_bottleneck": False,
-            "environment_failure": False,
-        },
-        "blocker": str(exc),
-        "role": exc.role,
-        "endpoint": exc.endpoint,
-        "check": exc.check,
-        "detail": exc.detail,
-    }
-
-
-def _write_report(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True))
-
-
-if __name__ == "__main__":
-    main()

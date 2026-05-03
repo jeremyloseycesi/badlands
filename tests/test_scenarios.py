@@ -8,6 +8,10 @@ from badlands.core.observations import assert_no_forbidden
 from badlands.core.scenario import DEFAULT_SCENARIO_PATH, load_scenario
 from badlands.core.state import initial_state
 
+# Constants for duplicated literals
+MISSION_TXT = "mission.txt"
+MISSION_WORKFLOW_TASKS = "mission.workflow_tasks"
+
 
 def _scenario_copy(tmp_path: Path, **updates) -> Path:
     data = json.loads(DEFAULT_SCENARIO_PATH.read_text())
@@ -37,7 +41,7 @@ def test_initial_state_is_fixture_driven(tmp_path: Path):
         tmp_path,
         hosts=[
             {"host_id": "ws-alice", "role": "workstation", "owner": "alice", "criticality": 4},
-            {"host_id": "files-1", "role": "file_share", "owner": "svc-files", "criticality": 5, "files": {"mission.txt": "target package"}},
+            {"host_id": "files-1", "role": "file_share", "owner": "svc-files", "criticality": 5, "files": {MISSION_TXT: "target package"}},
             {"host_id": "app-1", "role": "mission_app", "owner": "svc-app", "criticality": 5},
             {"host_id": "idp-1", "role": "identity", "owner": "svc-idp", "criticality": 5},
         ],
@@ -53,11 +57,11 @@ def test_initial_state_is_fixture_driven(tmp_path: Path):
             "initial_compromised_hosts": ["ws-alice"],
             "credential_target_user": "alice",
             "lateral_target_host": "files-1",
-            "collection_target": "mission.txt",
+            "collection_target": MISSION_TXT,
             "protected_assets": [
                 {
                     "asset_id": "mission-package",
-                    "file": "mission.txt",
+                    "file": MISSION_TXT,
                     "host_id": "files-1",
                     "service_id": "file_share",
                     "sensitivity": 5,
@@ -70,7 +74,7 @@ def test_initial_state_is_fixture_driven(tmp_path: Path):
                 {"objective_id": "disrupt-mission-app", "type": "disruption", "service_id": "mission_app"},
             ],
         },
-        **{"mission.workflow_tasks": []},
+        **{MISSION_WORKFLOW_TASKS: []},
         **{
             "mission.service_profiles": {
                 "mission_app": {"base_latency": 1, "degraded_latency": 6, "degraded_mode": "latency"},
@@ -92,7 +96,7 @@ def test_changing_green_task_schedule_changes_trace_behavior(tmp_path: Path):
         tmp_path,
         **{
             "mission.green_task_schedule": [2],
-            "mission.workflow_tasks": [],
+            MISSION_WORKFLOW_TASKS: [],
             "benign_noise.events": [],
         },
     )
@@ -163,7 +167,7 @@ def test_scenario_validates_dependency_references(tmp_path: Path):
 
 
 def test_scenario_validates_attacker_objective_references(tmp_path: Path):
-    bad_asset = _scenario_copy(tmp_path, **{"attacker.protected_assets": [{"asset_id": "bad", "file": "mission.txt", "host_id": "missing", "service_id": "file_share"}]})
+    bad_asset = _scenario_copy(tmp_path, **{"attacker.protected_assets": [{"asset_id": "bad", "file": MISSION_TXT, "host_id": "missing", "service_id": "file_share"}]})
     try:
         load_scenario(bad_asset)
     except ValueError as exc:
@@ -190,7 +194,7 @@ def test_scenario_validates_attacker_objective_references(tmp_path: Path):
     bad_workflow = _scenario_copy(
         tmp_path,
         **{
-            "mission.workflow_tasks": [
+            MISSION_WORKFLOW_TASKS: [
                 {"task_id": "wf-ok-1", "workflow_id": "bad", "task_type": "read_write_file", "scheduled_at": 1, "deadline_at": 2, "priority": 1, "required_role": "mission_analyst", "required_services": ["idp"], "required_files": []},
                 {"task_id": "wf-ok-2", "workflow_id": "bad", "task_type": "submit_report", "scheduled_at": 2, "deadline_at": 3, "priority": 1, "required_role": "mission_coordinator", "required_services": ["idp"], "required_files": []},
                 {"task_id": "wf-bad", "workflow_id": "bad", "task_type": "use_mission_app", "scheduled_at": 4, "deadline_at": 3, "priority": 1, "required_role": "mission_analyst", "required_services": ["idp"], "required_files": []},

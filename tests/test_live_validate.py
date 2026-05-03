@@ -26,6 +26,15 @@ from badlands.live_validate import (
 )
 from badlands.scoring.replay import derive_scores
 
+# Constants for duplicated literals
+SHARED_BASE_URL = "http://shared/v1"
+ATTACKER_BASE_URL = "http://attacker/v1"
+REPORT_JSON_FILENAME = "report.json"
+MALFORMED_JSON_INTENT_BAD = '{"intent": "bad" extra'
+MALFORMED_JSON_BAD = "{bad json"
+INTENT_REPORT_BLOCKAGE = "report blockage"
+RISK_MISSION_BLOCKED = "The mission task may remain blocked."
+
 
 class MockVLLMHandler(BaseHTTPRequestHandler):
     model_id = "mock-model"
@@ -91,9 +100,9 @@ def test_preflight_missing_model_fails(mock_vllm: str):
 
 
 def test_configured_endpoints_preserve_shared_infra_role_config(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("BADLANDS_DEFENDER_LLM_BASE_URL", "http://shared/v1")
-    monkeypatch.setenv("BADLANDS_GREEN_LLM_BASE_URL", "http://shared/v1")
-    monkeypatch.setenv("BADLANDS_ATTACKER_LLM_BASE_URL", "http://attacker/v1")
+    monkeypatch.setenv("BADLANDS_DEFENDER_LLM_BASE_URL", SHARED_BASE_URL)
+    monkeypatch.setenv("BADLANDS_GREEN_LLM_BASE_URL", SHARED_BASE_URL)
+    monkeypatch.setenv("BADLANDS_ATTACKER_LLM_BASE_URL", ATTACKER_BASE_URL)
     monkeypatch.setenv("BADLANDS_DEFENDER_LLM_MODEL", "nano")
     monkeypatch.setenv("BADLANDS_GREEN_LLM_MODEL", "nano")
     monkeypatch.setenv("BADLANDS_ATTACKER_LLM_MODEL", "super")
@@ -144,7 +153,7 @@ def test_report_extracts_telemetry_and_role_isolation(tmp_path: Path):
             "risk": "The attacker may progress while evidence is gathered.",
             "inference_telemetry": {
                 "role": "defender",
-                "endpoint": "http://shared/v1",
+                "endpoint": SHARED_BASE_URL,
                 "model": "nano",
                 "cache_key": "abc",
                 "cache_hit": False,
@@ -161,11 +170,11 @@ def test_report_extracts_telemetry_and_role_isolation(tmp_path: Path):
     )
     env.defender("query_endpoint", {"host_id": "ws-alice"}, decision_event_id=decision_id)
     env.run(10)
-    args = Namespace(trace=trace, cache=tmp_path / "cache", report=tmp_path / "report.json", seed=1, until=10)
+    args = Namespace(trace=trace, cache=tmp_path / "cache", report=tmp_path / REPORT_JSON_FILENAME, seed=1, until=10)
     endpoints = {
-        "green": RoleEndpoint("green", "http://shared/v1", "EMPTY", "nano"),
-        "defender": RoleEndpoint("defender", "http://shared/v1", "EMPTY", "nano"),
-        "attacker": RoleEndpoint("attacker", "http://attacker/v1", "EMPTY", "super"),
+        "green": RoleEndpoint("green", SHARED_BASE_URL, "EMPTY", "nano"),
+        "defender": RoleEndpoint("defender", SHARED_BASE_URL, "EMPTY", "nano"),
+        "attacker": RoleEndpoint("attacker", ATTACKER_BASE_URL, "EMPTY", "super"),
     }
     report = build_report(
         args=args,
@@ -254,7 +263,7 @@ def test_malformed_outputs_are_preserved_on_invalid_decision(tmp_path: Path):
         def complete_json(self, messages, *, model=None, validator=None):
             raise InvalidLLMDecision(
                 "attacker",
-                {"raw_outputs": [{"attempt": 1, "max_tokens": 384, "content": '{"intent": "bad" extra'}]},
+                {"raw_outputs": [{"attempt": 1, "max_tokens": 384, "content": MALFORMED_JSON_INTENT_BAD}]},
                 "LLM did not return parseable JSON after retries: Extra data",
                 {
                     "endpoint": "test-client",
@@ -267,13 +276,13 @@ def test_malformed_outputs_are_preserved_on_invalid_decision(tmp_path: Path):
                     "repair_count": 0,
                     "validation_error": "Extra data",
                     "invalid_decision_reason": "Extra data",
-                    "raw_outputs": [{"attempt": 1, "max_tokens": 384, "content": '{"intent": "bad" extra'}],
+                    "raw_outputs": [{"attempt": 1, "max_tokens": 384, "content": MALFORMED_JSON_INTENT_BAD}],
                 },
             )
 
     with pytest.raises(InvalidLLMDecision) as err:
         AttackerLLM(cache_dir=tmp_path, seed=1, client=MalformedClient()).decide({"results": []})
-    assert err.value.raw["raw_outputs"][0]["content"] == '{"intent": "bad" extra'
+    assert err.value.raw["raw_outputs"][0]["content"] == MALFORMED_JSON_INTENT_BAD
     assert err.value.telemetry["raw_outputs"][0]["max_tokens"] == 384
 
 
@@ -285,12 +294,12 @@ def test_report_includes_invalid_decisions_for_qualitative_review(tmp_path: Path
         0,
         {
             "role": "green",
-            "raw_decision": {"raw_outputs": [{"attempt": 1, "content": "{bad json"}]},
+            "raw_decision": {"raw_outputs": [{"attempt": 1, "content": MALFORMED_JSON_BAD}]},
             "reason": "parse failure",
             "observation": {"mission": []},
             "inference_telemetry": {
                 "role": "green",
-                "endpoint": "http://shared/v1",
+                "endpoint": SHARED_BASE_URL,
                 "model": "nano",
                 "cache_key": "green_bad",
                 "cache_path": str(tmp_path / "green_bad.json"),
@@ -299,17 +308,17 @@ def test_report_includes_invalid_decisions_for_qualitative_review(tmp_path: Path
                 "wall_latency_s": 1.0,
                 "attempt_count": 1,
                 "repair_count": 0,
-                "raw_outputs": [{"attempt": 1, "content": "{bad json"}],
+                "raw_outputs": [{"attempt": 1, "content": MALFORMED_JSON_BAD}],
             },
         },
         agent="green",
     )
     env.run(1)
-    args = Namespace(trace=trace, cache=tmp_path, report=tmp_path / "report.json", seed=1, until=1)
+    args = Namespace(trace=trace, cache=tmp_path, report=tmp_path / REPORT_JSON_FILENAME, seed=1, until=1)
     endpoints = {
-        "green": RoleEndpoint("green", "http://shared/v1", "EMPTY", "nano"),
-        "defender": RoleEndpoint("defender", "http://shared/v1", "EMPTY", "nano"),
-        "attacker": RoleEndpoint("attacker", "http://attacker/v1", "EMPTY", "super"),
+        "green": RoleEndpoint("green", SHARED_BASE_URL, "EMPTY", "nano"),
+        "defender": RoleEndpoint("defender", SHARED_BASE_URL, "EMPTY", "nano"),
+        "attacker": RoleEndpoint("attacker", ATTACKER_BASE_URL, "EMPTY", "super"),
     }
     report = build_report(
         args=args,
@@ -320,7 +329,7 @@ def test_report_includes_invalid_decisions_for_qualitative_review(tmp_path: Path
     )
     invalid = report["qualitative_output_checklist"]["green"][0]
     assert invalid["event_type"] == "llm_decision_invalid"
-    assert invalid["raw_outputs"][0]["content"] == "{bad json"
+    assert invalid["raw_outputs"][0]["content"] == MALFORMED_JSON_BAD
 
 
 def test_backpressure_unavailable_is_explicit_in_preflight(mock_vllm: str):
@@ -334,11 +343,11 @@ def test_backpressure_unavailable_is_explicit_in_preflight(mock_vllm: str):
 def test_score_snapshot_missing_is_exact_blocker(tmp_path: Path):
     trace = tmp_path / "empty.jsonl"
     MissionDeskEnv(trace, seed=1, no_green=True)
-    args = Namespace(trace=trace, cache=tmp_path, report=tmp_path / "report.json", seed=1, until=1)
+    args = Namespace(trace=trace, cache=tmp_path, report=tmp_path / REPORT_JSON_FILENAME, seed=1, until=1)
     endpoints = {
-        "green": RoleEndpoint("green", "http://shared/v1", "EMPTY", "nano"),
-        "defender": RoleEndpoint("defender", "http://shared/v1", "EMPTY", "nano"),
-        "attacker": RoleEndpoint("attacker", "http://attacker/v1", "EMPTY", "super"),
+        "green": RoleEndpoint("green", SHARED_BASE_URL, "EMPTY", "nano"),
+        "defender": RoleEndpoint("defender", SHARED_BASE_URL, "EMPTY", "nano"),
+        "attacker": RoleEndpoint("attacker", ATTACKER_BASE_URL, "EMPTY", "super"),
     }
     with pytest.raises(RuntimeError, match="completed-run blocker: score_snapshot missing"):
         build_report(args=args, endpoints=endpoints, preflight_results=[], episode={"episode_wall_clock_s": 0.1}, replay_score={})
@@ -376,23 +385,23 @@ def test_live_green_apply_submits_selected_action(tmp_path: Path):
             "observation": {"mission": []},
             "observation_event_ids": [],
             "raw_decision": {
-                "intent": "report blockage",
+                "intent": INTENT_REPORT_BLOCKAGE,
                 "action": "create_ticket",
                 "parameters": {"reason": "blocked"},
                 "confidence": 0.8,
                 "evidence_ids": [],
                 "rationale": "The user needs help with the task.",
                 "expected_effect": "Create a user-visible support ticket.",
-                "risk": "The mission task may remain blocked.",
+                "risk": RISK_MISSION_BLOCKED,
             },
-            "intent": "report blockage",
+            "intent": INTENT_REPORT_BLOCKAGE,
             "action": "create_ticket",
             "parameters": {"reason": "blocked"},
             "confidence": 0.8,
             "evidence_ids": [],
             "rationale": "The user needs help with the task.",
             "expected_effect": "Create a user-visible support ticket.",
-            "risk": "The mission task may remain blocked.",
+            "risk": RISK_MISSION_BLOCKED,
         },
         agent="green",
     )
@@ -434,14 +443,14 @@ def test_live_green_observation_uses_scenario_workflow(tmp_path: Path):
     assert observation["mission"][0]["deadline_at"] == 8
 
     decision = LLMDecision(
-        "report blockage",
+        INTENT_REPORT_BLOCKAGE,
         "create_ticket",
         {"reason": "blocked"},
         0.8,
         [],
         "The user needs help with the assigned workflow.",
         "Create a visible support ticket.",
-        "The mission task may remain blocked.",
+        RISK_MISSION_BLOCKED,
     )
     decision_event = env.trace.emit("llm_decision", 0, decision.trace_payload("green", observation), agent="green")
     states["green"].apply(decision, decision_event)
